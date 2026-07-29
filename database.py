@@ -38,6 +38,7 @@ class Vacancy:
     work_format: str
     llm_decision: bool | None
     llm_reason: str
+    fit_summary: str
     confidence: float | None
     cover_letter: str
     status: VacancyStatus
@@ -141,6 +142,7 @@ class Database:
                     work_format TEXT NOT NULL DEFAULT 'unknown',
                     llm_decision INTEGER,
                     llm_reason TEXT NOT NULL DEFAULT '',
+                    fit_summary TEXT NOT NULL DEFAULT '',
                     confidence REAL,
                     cover_letter TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL CHECK (status IN ({statuses})),
@@ -198,6 +200,7 @@ class Database:
                 "company_reviews_count": "INTEGER",
                 "employment_form": "TEXT NOT NULL DEFAULT 'unknown'",
                 "work_format": "TEXT NOT NULL DEFAULT 'unknown'",
+                "fit_summary": "TEXT NOT NULL DEFAULT ''",
             }
             for name, definition in migrations.items():
                 if name not in columns:
@@ -223,6 +226,7 @@ class Database:
             work_format=row["work_format"],
             llm_decision=None if row["llm_decision"] is None else bool(row["llm_decision"]),
             llm_reason=row["llm_reason"],
+            fit_summary=row["fit_summary"],
             confidence=row["confidence"],
             cover_letter=row["cover_letter"],
             status=VacancyStatus(row["status"]),
@@ -348,13 +352,14 @@ class Database:
         confidence: float,
         now: datetime,
         ttl_minutes: int,
+        fit_summary: str = "",
     ) -> bool:
         with self._connect() as connection:
             cursor = connection.execute(
                 """
                 UPDATE vacancies SET
                     status = ?, cover_letter = ?, llm_decision = ?,
-                    llm_reason = ?, confidence = ?, approval_requested_at = ?,
+                    llm_reason = ?, fit_summary = ?, confidence = ?, approval_requested_at = ?,
                     approval_expires_at = ?, error_text = ''
                 WHERE id = ? AND status = ?
                 """,
@@ -363,6 +368,7 @@ class Database:
                     cover_letter,
                     int(llm_decision),
                     llm_reason,
+                    fit_summary,
                     confidence,
                     _iso(now),
                     _iso(now + timedelta(minutes=ttl_minutes)),
@@ -380,18 +386,20 @@ class Database:
         llm_decision: bool,
         llm_reason: str,
         confidence: float,
+        fit_summary: str = "",
     ) -> bool:
         with self._connect() as connection:
             cursor = connection.execute(
                 """
                 UPDATE vacancies SET cover_letter = ?, llm_decision = ?,
-                    llm_reason = ?, confidence = ?
+                    llm_reason = ?, fit_summary = ?, confidence = ?
                 WHERE id = ? AND status = ?
                 """,
                 (
                     cover_letter,
                     int(llm_decision),
                     llm_reason,
+                    fit_summary,
                     confidence,
                     job_id,
                     VacancyStatus.DISCOVERED.value,

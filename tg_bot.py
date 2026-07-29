@@ -30,6 +30,7 @@ from aiogram.types import (
 from approval import ApprovalService
 from config import Settings
 from database import Database, Vacancy
+from fit_summary import FIT_SUMMARY_FALLBACK
 
 
 logger = logging.getLogger(__name__)
@@ -240,6 +241,10 @@ class TelegramService:
         rating = f"{vacancy.company_rating:.1f}".replace(".", ",")
         return f"★ {rating}/5 · {vacancy.company_reviews_count} отзывов"
 
+    @staticmethod
+    def _fit_lines(vacancy: Vacancy) -> list[str]:
+        return (vacancy.fit_summary or FIT_SUMMARY_FALLBACK).splitlines()
+
     @classmethod
     def _rich_card(
         cls, vacancy: Vacancy, status: str | None = None
@@ -285,9 +290,15 @@ class TelegramService:
                 blocks=company_blocks,
                 is_open=True,
             ),
-            InputRichBlockParagraph(
-                text=[RichTextBold(text="Почему мне подходит: "), vacancy.llm_reason]
-            ),
+            InputRichBlockSectionHeading(text="Почему мне подходит", size=3),
+            *[
+                InputRichBlockParagraph(
+                    text=[RichTextBold(text=f"{category}: "), value]
+                )
+                for line in cls._fit_lines(vacancy)
+                for category, separator, value in [line.partition(": ")]
+                if separator
+            ],
             InputRichBlockParagraph(
                 text=[RichTextBold(text="Уверенность: "), cls._confidence(vacancy)]
             ),
@@ -334,11 +345,17 @@ class TelegramService:
             ]
         )
         company_text = "\n".join(company_lines)
+        fit_text = "\n".join(
+            f"<b>{html.escape(category)}:</b> {html.escape(value)}"
+            for line in cls._fit_lines(vacancy)
+            for category, separator, value in [line.partition(": ")]
+            if separator
+        )
         text = (
             f"<b>{html.escape(vacancy.title)}</b>\n"
             f"<a href=\"{html.escape(vacancy.url, quote=True)}\">Открыть вакансию</a>\n\n"
             f"{company_text}\n\n"
-            f"Почему мне подходит: {html.escape(vacancy.llm_reason)}\n"
+            f"<b>Почему мне подходит</b>\n{fit_text}\n"
             f"Уверенность: {cls._confidence(vacancy)}\n\n"
             f"<b>Сопроводительное письмо</b>\n{html.escape(vacancy.cover_letter)}"
         )

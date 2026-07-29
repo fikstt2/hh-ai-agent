@@ -123,6 +123,28 @@ def test_company_details_and_conditions_survive_reopen(tmp_path: Path) -> None:
     assert vacancy.work_format == "remote"
 
 
+def test_fit_summary_survives_reopen(tmp_path: Path) -> None:
+    path = tmp_path / "agent.db"
+    database = Database(path)
+    database.init()
+    discover(database, letter="")
+
+    assert database.store_analysis(
+        "job-1",
+        cover_letter="Letter",
+        llm_decision=True,
+        llm_reason="Internal filter reason.",
+        confidence=0.8,
+        fit_summary="Опыт: backend-сервисы.\nФормат: удалённо.",
+    )
+
+    vacancy = Database(path).get("job-1")
+
+    assert vacancy is not None
+    assert vacancy.llm_reason == "Internal filter reason."
+    assert vacancy.fit_summary == "Опыт: backend-сервисы.\nФормат: удалённо."
+
+
 def test_init_adds_company_columns_without_losing_existing_vacancy(tmp_path: Path) -> None:
     path = tmp_path / "agent.db"
     database = Database(path)
@@ -172,6 +194,7 @@ def test_init_adds_company_columns_without_losing_existing_vacancy(tmp_path: Pat
     assert vacancy.company_reviews_count is None
     assert vacancy.employment_form == "unknown"
     assert vacancy.work_format == "unknown"
+    assert vacancy.fit_summary == ""
 
 
 def test_unprocessed_discovered_returns_only_interrupted_rows(tmp_path: Path) -> None:

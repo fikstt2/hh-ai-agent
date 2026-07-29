@@ -4,7 +4,7 @@ import json
 import logging
 import re
 from dataclasses import asdict, replace
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -38,44 +38,6 @@ def _needs_shortening(response: object, text: str, max_length: int) -> bool:
         or len(text) > max_length
         or _COMPLETE_END.search(text) is None
     )
-
-
-def normalize_first_person(text: str, candidate_name: str) -> str:
-    normalized = text.strip()
-    names = [candidate_name.strip()]
-    if candidate_name.strip():
-        names.append(candidate_name.split()[0])
-    for name in dict.fromkeys(name for name in names if len(name) >= 3):
-        escaped = re.escape(name)
-        normalized = re.sub(
-            rf"\b{escaped}\s+соответствует\b",
-            "Я соответствую",
-            normalized,
-            flags=re.IGNORECASE,
-        )
-    replacements = (
-        (r"\b(?:кандидат|соискатель)\s+соответствует\b", "Я соответствую"),
-        (r"\bего опыт\b", "Мой опыт"),
-        (r"\bу него\b", "У меня"),
-        (r"\bон может\b", "Я могу"),
-        (r"\bон готов\b", "Я готов"),
-    )
-    for pattern, replacement in replacements:
-        normalized = re.sub(pattern, replacement, normalized, flags=re.IGNORECASE)
-
-    first_person = re.search(
-        r"\b(?:я|мне|мой|моя|моё|мои|у меня)\b", normalized, re.IGNORECASE
-    )
-    forbidden = [r"\b(?:кандидат|соискатель)\b", r"\bего опыт\b", r"\bу него\b"]
-    forbidden.extend(
-        rf"\b{re.escape(name)}\b"
-        for name in dict.fromkeys(name for name in names if len(name) >= 3)
-    )
-    if not first_person or any(
-        re.search(pattern, normalized, re.IGNORECASE) for pattern in forbidden
-    ):
-        return ""
-    return normalized
 
 
 def plain_text(text: str) -> str:
@@ -129,6 +91,14 @@ class SuitabilityResult(BaseModel):
     seniority: Literal["intern", "junior", "other", "unknown"]
     confidence: float = Field(ge=0, le=1)
     reason: str = Field(min_length=1, max_length=2000)
+    fit_points: list[dict[str, Any]] | None = None
+
+    @field_validator("fit_points", mode="before")
+    @classmethod
+    def tolerate_invalid_fit_points(cls, value: object) -> object:
+        if not isinstance(value, list):
+            return None
+        return [item for item in value if isinstance(item, dict)]
 
     @field_validator("reason")
     @classmethod
@@ -201,10 +171,14 @@ class VacancyAnalyzer:
                 "Set suitable=true only when role_match=true and seniority is intern or "
                 "junior. An implicit junior level requires an explicit no-experience, "
                 "up-to-one-year, entry-level, or equivalent requirement. Treat 1-3 years "
-                "without another junior signal as seniority=unknown. Explain the result "
-                "in Russian in three to five complete sentences from the candidate's "
-                "first-person perspective, explaining why this vacancy suits them. "
-                "Do not name or describe the candidate in the third person. "
+                "without another junior signal as seniority=unknown. Write reason as one "
+                "concise complete Russian sentence explaining the filter decision. For "
+                "suitable vacancies, add fit_points with two to four concise Russian items "
+                "using only categories Опыт, Навыки, Задачи, Формат, Локация. Each item "
+                "must contain category and text of at most 140 characters. fit_points are "
+                "display-only: never use their presence, quality, or count to change "
+                "suitable, role_match, seniority, or confidence. Do not name the candidate "
+                "or write an essay. "
                 f"{HUMANIZER_POLICY}"
             ),
             payload={
@@ -222,9 +196,6 @@ class VacancyAnalyzer:
             response, result = await self.provider.generate_structured(
                 request, SuitabilityResult
             )
-            result = self._normalize_reason(result)
-            if result is None:
-                return self._invalid_result()
             if _needs_shortening(response, result.reason, REASON_MAX_LENGTH):
                 request = replace(
                     request,
@@ -237,9 +208,6 @@ class VacancyAnalyzer:
                 _, result = await self.provider.generate_structured(
                     request, SuitabilityResult
                 )
-                result = self._normalize_reason(result)
-                if result is None:
-                    return self._invalid_result()
                 reason = complete_sentences(result.reason, REASON_MAX_LENGTH)
                 if not reason:
                     return self._invalid_result()
@@ -338,16 +306,6 @@ class VacancyAnalyzer:
             confidence=0.0,
             reason="Invalid model response.",
         )
-
-    def _normalize_reason(
-        self, result: SuitabilityResult
-    ) -> SuitabilityResult | None:
-        if not result.suitable:
-            return result
-        reason = normalize_first_person(
-            result.reason, self.settings.profile.candidate.name
-        )
-        return result.model_copy(update={"reason": reason}) if reason else None
 
     def _provider_name(self) -> str:
         adapter = getattr(self.provider, "adapter", self.provider)

@@ -66,7 +66,13 @@ def analyzer(
 def test_valid_structured_suitability_is_accepted(tmp_path: Path) -> None:
     vacancy_analyzer, _ = analyzer(
         tmp_path,
-        [response('{"suitable": true, "role_match": true, "seniority": "junior", "confidence": 0.82, "reason": "Мне подходит эта backend-вакансия."}')],
+        [
+            response(
+                '{"suitable": true, "role_match": true, "seniority": "junior", '
+                '"confidence": 0.82, "reason": "Мне подходит эта backend-вакансия.", '
+                '"fit_points": [{"category": "Навыки", "text": "Python"}]}'
+            )
+        ],
     )
 
     result = asyncio.run(vacancy_analyzer.assess("Developer", "Description"))
@@ -77,6 +83,7 @@ def test_valid_structured_suitability_is_accepted(tmp_path: Path) -> None:
         seniority="junior",
         confidence=0.82,
         reason="Мне подходит эта backend-вакансия.",
+        fit_points=[{"category": "Навыки", "text": "Python"}],
     )
 
 
@@ -103,45 +110,113 @@ def test_humanizer_policy_is_sent_for_assessment_and_letter(tmp_path: Path) -> N
         assert "Do not use Markdown" in request.system_instructions
 
 
-def test_positive_reason_is_normalized_to_first_person(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fit_points", [None, "broken", {"category": "Опыт"}, 42])
+def test_invalid_fit_points_do_not_change_positive_decision(
+    tmp_path: Path, fit_points: object
+) -> None:
+    raw = json.dumps(
+        {
+            "suitable": True,
+            "role_match": True,
+            "seniority": "junior",
+            "confidence": 0.82,
+            "reason": "Роль соответствует целевым ограничениям.",
+            "fit_points": fit_points,
+        },
+        ensure_ascii=False,
+    )
+    vacancy_analyzer, _ = analyzer(tmp_path, [response(raw)])
+
+    result = asyncio.run(vacancy_analyzer.assess("Developer", "Description"))
+
+    assert result.suitable is True
+    assert result.role_match is True
+    assert result.seniority == "junior"
+    assert result.confidence == 0.82
+    assert result.fit_points is None
+
+
+def test_fit_points_drop_non_object_items(tmp_path: Path) -> None:
+    raw = json.dumps(
+        {
+            "suitable": True,
+            "role_match": True,
+            "seniority": "junior",
+            "confidence": 0.82,
+            "reason": "Роль соответствует целевым ограничениям.",
+            "fit_points": [
+                {"category": "Опыт", "text": "Стажировка"},
+                "broken",
+                42,
+                None,
+                {"category": "Навыки"},
+            ],
+        },
+        ensure_ascii=False,
+    )
+    vacancy_analyzer, _ = analyzer(tmp_path, [response(raw)])
+
+    result = asyncio.run(vacancy_analyzer.assess("Developer", "Description"))
+
+    assert result.fit_points == [
+        {"category": "Опыт", "text": "Стажировка"},
+        {"category": "Навыки"},
+    ]
+
+
+def test_fit_points_default_to_none_when_missing(tmp_path: Path) -> None:
     vacancy_analyzer, _ = analyzer(
         tmp_path,
         [
             response(
                 '{"suitable": true, "role_match": true, "seniority": "junior", '
-                '"confidence": 0.82, "reason": "Test Candidate соответствует требованиям. '
-                'Его опыт подходит для задач вакансии."}'
+                '"confidence": 0.82, "reason": "Роль соответствует целевым ограничениям."}'
             )
         ],
     )
 
     result = asyncio.run(vacancy_analyzer.assess("Developer", "Description"))
 
-    assert result.reason == (
-        "Я соответствую требованиям. Мой опыт подходит для задач вакансии."
+    assert result.fit_points is None
+
+
+def test_fit_points_cannot_turn_negative_decision_positive(tmp_path: Path) -> None:
+    raw = json.dumps(
+        {
+            "suitable": False,
+            "role_match": False,
+            "seniority": "other",
+            "confidence": 0.2,
+            "reason": "Направление не соответствует профилю.",
+            "fit_points": [{"category": "Опыт", "text": "идеальное совпадение"}],
+        },
+        ensure_ascii=False,
     )
+    vacancy_analyzer, _ = analyzer(tmp_path, [response(raw)])
+
+    result = asyncio.run(vacancy_analyzer.assess("Sales", "Description"))
+
+    assert result.suitable is False
+    assert result.role_match is False
 
 
-def test_unconvertible_positive_reason_fails_closed(tmp_path: Path) -> None:
-    vacancy_analyzer, _ = analyzer(
+def test_assessment_prompt_marks_fit_points_as_display_only(tmp_path: Path) -> None:
+    vacancy_analyzer, adapter = analyzer(
         tmp_path,
         [
             response(
-                '{"suitable": true, "role_match": true, "seniority": "junior", '
-                '"confidence": 0.82, "reason": "Работодатель оценит Test Candidate."}'
+                '{"suitable":false,"role_match":false,"seniority":"other",'
+                '"confidence":0.1,"reason":"Не подходит."}'
             )
         ],
     )
 
-    result = asyncio.run(vacancy_analyzer.assess("Developer", "Description"))
+    asyncio.run(vacancy_analyzer.assess("Developer", "Description"))
 
-    assert result == SuitabilityResult(
-        suitable=False,
-        role_match=False,
-        seniority="unknown",
-        confidence=0.0,
-        reason="Invalid model response.",
-    )
+    prompt = adapter.requests[0].system_instructions
+    assert "fit_points are display-only" in prompt
+    assert "two to four" in prompt
+    assert "140 characters" in prompt
 
 
 @pytest.mark.parametrize(

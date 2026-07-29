@@ -53,7 +53,11 @@ class FakeAnalyzer:
             role_match=True,
             seniority="junior",
             confidence=0.91,
-            reason="Relevant work.",
+            reason="Internal filter reason.",
+            fit_points=[
+                {"category": "Опыт", "text": "backend-сервисы."},
+                {"category": "Формат", "text": "частичная удалённая занятость."},
+            ],
         )
 
     async def generate_cover_letter(self, title: str, description: str) -> str:
@@ -85,6 +89,7 @@ class DecisionAnalyzer(FakeAnalyzer):
             seniority=self.seniority,
             confidence=0.9,
             reason="Проверка завершена.",
+            fit_points=[{"category": "Опыт", "text": "backend-сервисы."}],
         )
 
 
@@ -147,6 +152,10 @@ def test_dry_run_records_and_previews_without_pending_actions(tmp_path: Path) ->
     vacancy = database.get("job-1")
     assert vacancy.status is VacancyStatus.DISCOVERED
     assert vacancy.cover_letter == "Safe local-profile letter"
+    assert vacancy.llm_reason == "Internal filter reason."
+    assert vacancy.fit_summary == (
+        "Опыт: backend-сервисы.\nФормат: частичная удалённая занятость."
+    )
     assert telegram.previews == [("job-1", False)]
 
 
@@ -169,7 +178,12 @@ def test_approval_mode_records_pending_and_sends_actions(tmp_path: Path) -> None
         )
     )
 
-    assert database.get("job-1").status is VacancyStatus.PENDING_APPROVAL
+    vacancy = database.get("job-1")
+    assert vacancy.status is VacancyStatus.PENDING_APPROVAL
+    assert vacancy.llm_reason == "Internal filter reason."
+    assert vacancy.fit_summary == (
+        "Опыт: backend-сервисы.\nФормат: частичная удалённая занятость."
+    )
     assert telegram.previews == [("job-1", True)]
 
 
@@ -496,6 +510,8 @@ def test_role_or_seniority_mismatch_is_rejected_without_preview(
         )
     )
 
-    assert database.get(SUMMARY.id).status is VacancyStatus.REJECTED_BY_LLM
+    vacancy = database.get(SUMMARY.id)
+    assert vacancy.status is VacancyStatus.REJECTED_BY_LLM
+    assert vacancy.fit_summary == ""
     assert hh_client.company_reads == []
     assert telegram.previews == []

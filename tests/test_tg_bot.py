@@ -6,7 +6,13 @@ from pathlib import Path
 import pytest
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import SendRichMessage
-from aiogram.types import InputRichBlockDetails, InputRichMessage
+from aiogram.types import (
+    InputRichBlockDetails,
+    InputRichBlockParagraph,
+    InputRichBlockSectionHeading,
+    InputRichMessage,
+    RichTextBold,
+)
 
 from approval import ApprovalService
 from config import load_settings
@@ -107,7 +113,12 @@ def service(
     return telegram, database, control, bot
 
 
-def add_preview_vacancy(database: Database) -> None:
+def add_preview_vacancy(
+    database: Database,
+    fit_summary: str = (
+        "Опыт: backend-сервисы.\nФормат: частичная удалённая занятость."
+    ),
+) -> None:
     assert database.discover(
         job_id="job-1",
         title="Python <Developer>",
@@ -127,6 +138,7 @@ def add_preview_vacancy(database: Database) -> None:
         llm_decision=True,
         llm_reason="Relevant & local",
         confidence=0.87,
+        fit_summary=fit_summary,
         now=NOW,
         ttl_minutes=30,
     )
@@ -211,9 +223,44 @@ def test_rich_preview_explains_why_it_fits_me(tmp_path: Path) -> None:
 
     asyncio.run(telegram.send_preview(database.get("job-1"), include_actions=False))
 
-    rendered = repr(bot.rich_messages[0]["rich_message"].blocks)
-    assert "Почему мне подходит: " in rendered
-    assert "Почему подходит: " not in rendered
+    blocks = bot.rich_messages[0]["rich_message"].blocks
+    heading = next(
+        index
+        for index, block in enumerate(blocks)
+        if isinstance(block, InputRichBlockSectionHeading)
+        and block.text == "Почему мне подходит"
+    )
+    paragraphs = blocks[heading + 1 : heading + 3]
+    assert all(isinstance(block, InputRichBlockParagraph) for block in paragraphs)
+    assert [
+        (block.text[0].text, block.text[1]) for block in paragraphs
+    ] == [
+        ("Опыт: ", "backend-сервисы."),
+        ("Формат: ", "частичная удалённая занятость."),
+    ]
+    assert all(isinstance(block.text[0], RichTextBold) for block in paragraphs)
+    assert "Relevant & local" not in repr(blocks)
+
+
+def test_empty_fit_summary_uses_neutral_fallback(tmp_path: Path) -> None:
+    telegram, database, _, bot = service(tmp_path, "dry_run")
+    add_preview_vacancy(database, fit_summary="")
+
+    asyncio.run(telegram.send_preview(database.get("job-1"), include_actions=False))
+
+    blocks = bot.rich_messages[0]["rich_message"].blocks
+    heading = next(
+        index
+        for index, block in enumerate(blocks)
+        if isinstance(block, InputRichBlockSectionHeading)
+        and block.text == "Почему мне подходит"
+    )
+    paragraph = blocks[heading + 1]
+    assert isinstance(paragraph, InputRichBlockParagraph)
+    assert paragraph.text == [
+        RichTextBold(text="Цель: "),
+        "вакансия соответствует моему направлению развития.",
+    ]
 
 
 def test_rating_line_is_hidden_when_reviews_count_is_missing(tmp_path: Path) -> None:
@@ -248,8 +295,26 @@ def test_rich_rejection_falls_back_to_escaped_html(tmp_path: Path) -> None:
     assert "★ 4,7/5 · 128 отзывов" in bot.messages[0]["text"]
     assert "Формат: удалённо" in bot.messages[0]["text"]
     assert "Занятость: частичная" in bot.messages[0]["text"]
-    assert "Почему мне подходит:" in bot.messages[0]["text"]
-    assert "Почему подходит:" not in bot.messages[0]["text"]
+    assert "<b>Почему мне подходит</b>" in bot.messages[0]["text"]
+    assert "<b>Опыт:</b> backend-сервисы." in bot.messages[0]["text"]
+    assert "<b>Формат:</b> частичная удалённая занятость." in bot.messages[0]["text"]
+    assert "Relevant &amp; local" not in bot.messages[0]["text"]
+
+
+def test_html_fallback_bolds_only_escaped_fit_category(tmp_path: Path) -> None:
+    telegram, database, _, bot = service(
+        tmp_path,
+        rich_error=rich_error(TelegramBadRequest, "method is not supported"),
+    )
+    add_preview_vacancy(database, fit_summary="Опыт & стаж: <backend & APIs>")
+
+    asyncio.run(telegram.send_preview(database.get("job-1"), include_actions=False))
+
+    assert (
+        "<b>Опыт &amp; стаж:</b> &lt;backend &amp; APIs&gt;"
+        in bot.messages[0]["text"]
+    )
+    assert "<b>Опыт &amp; стаж: &lt;backend" not in bot.messages[0]["text"]
 
 
 def test_rich_transport_error_does_not_send_duplicate_html(tmp_path: Path) -> None:
