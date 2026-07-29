@@ -81,13 +81,10 @@ def managed(
     return provider, adapter, database
 
 
-@pytest.mark.parametrize("error", [LLMTimeoutError(), LLMRateLimitError()])
-def test_retryable_errors_retry_once_with_bounded_delay(
-    tmp_path: Path, error: Exception
-) -> None:
+def test_timeout_retries_once_with_short_delay(tmp_path: Path) -> None:
     sleeps: list[float] = []
     provider, adapter, database = managed(
-        tmp_path, [error, response()], sleeps=sleeps
+        tmp_path, [LLMTimeoutError(), response()], sleeps=sleeps
     )
 
     result = asyncio.run(provider.generate_text(request()))
@@ -96,6 +93,17 @@ def test_retryable_errors_retry_once_with_bounded_delay(
     assert len(adapter.requests) == 2
     assert sleeps == [0.5]
     assert database.llm_requests_today(NOW) == 2
+
+
+def test_rate_limit_without_hint_waits_before_retry(tmp_path: Path) -> None:
+    sleeps: list[float] = []
+    provider, adapter, _ = managed(
+        tmp_path, [LLMRateLimitError(), response()], sleeps=sleeps
+    )
+
+    assert asyncio.run(provider.generate_text(request())).text == "ok"
+    assert len(adapter.requests) == 2
+    assert sleeps == [15.0]
 
 
 def test_authentication_error_is_not_retried(tmp_path: Path) -> None:
@@ -112,9 +120,9 @@ def test_authentication_error_is_not_retried(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("retry_after", "expected_delay"),
-    [(100.0, 5.0), (float("nan"), 0.5), (-1.0, 0.5)],
+    [(100.0, 100.0), (1000.0, 300.0), (float("nan"), 15.0), (-1.0, 15.0)],
 )
-def test_retry_after_hint_is_finite_and_bounded(
+def test_rate_limit_retry_after_hint_is_respected_and_bounded(
     tmp_path: Path, retry_after: float, expected_delay: float
 ) -> None:
     sleeps: list[float] = []

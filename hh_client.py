@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode, urljoin, urlparse
 from uuid import uuid4
 
 from approval import ApplicationPermission, ApprovalGuard
@@ -45,9 +46,70 @@ class VacancyDetails:
     company: str = ""
     description: str = ""
     error: str = ""
+    employment_form: str = "unknown"
+    work_format: str = "unknown"
+    location: str = ""
+    experience: str = "unknown"
+    company_url: str = ""
+
+
+@dataclass(frozen=True)
+class CompanyDetails:
+    rating: float | None = None
+    reviews_count: int | None = None
 
 
 CaptchaSolver = Callable[[Path, str, int], Awaitable[str | None]]
+
+
+async def _visible_text(page: Any, *selectors: str) -> str:
+    for selector in selectors:
+        locator = page.locator(selector)
+        if await locator.is_visible():
+            return (await locator.inner_text()).strip()
+    return ""
+
+
+def _employment_form(text: str) -> str:
+    normalized = text.lower()
+    if "частич" in normalized or "part-time" in normalized:
+        return "PART"
+    if "полн" in normalized or "full-time" in normalized:
+        return "FULL"
+    return "unknown"
+
+
+def _work_format(text: str) -> str:
+    normalized = text.lower()
+    if "удален" in normalized or "удалён" in normalized or "remote" in normalized:
+        return "REMOTE"
+    if "гибрид" in normalized or "hybrid" in normalized:
+        return "HYBRID"
+    if "офис" in normalized or "на месте" in normalized:
+        return "OFFICE"
+    return "unknown"
+
+
+def normalize_employment_mode(text: str) -> tuple[str, str]:
+    return _employment_form(text), _work_format(text)
+
+
+def _vacancy_id(url: str) -> str | None:
+    match = re.search(r"(?:^|/)vacancy/(\d+)(?:/|$)", urlparse(url).path)
+    return match.group(1) if match else None
+
+
+def _company_url(vacancy_url: str, href: str | None) -> str:
+    if not href:
+        return ""
+    parsed = urlparse(urljoin(vacancy_url, href))
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in {"hh.ru", "www.hh.ru"}
+        or re.fullmatch(r"/employer/\d+/?", parsed.path) is None
+    ):
+        return ""
+    return f"https://hh.ru{parsed.path.rstrip('/')}"
 
 
 async def classify_page(page: Any) -> PageState:
@@ -146,8 +208,9 @@ class HHClient:
         experience_filters: tuple[str, ...],
     ) -> list[VacancySummary]:
         results: list[VacancySummary] = []
-        page = await self.context.new_page()
+        page = None
         try:
+            page = await self.context.new_page()
             for page_number in range(self.settings.max_pages_per_query):
                 params: dict[str, Any] = {
                     "text": query,
@@ -158,6 +221,10 @@ class HHClient:
                     params["area"] = list(areas)
                 if experience_filters:
                     params["experience"] = list(experience_filters)
+                params["employment_form"] = list(
+                    self.settings.profile.hh.employment_forms
+                )
+                params["work_format"] = list(self.settings.profile.hh.work_formats)
                 await self._delay()
                 await page.goto(
                     f"https://hh.ru/search/vacancy?{urlencode(params, doseq=True)}",
@@ -172,7 +239,7 @@ class HHClient:
                     title = (await card.inner_text()).strip()
                     if not href:
                         continue
-                    job_id = urlparse(href).path.rstrip("/").split("/")[-1]
+                    job_id = _vacancy_id(href)
                     if job_id and self.database.get(job_id) is None:
                         results.append(VacancySummary(job_id, title, href, query))
                     if len(results) >= self.settings.max_vacancies_per_query:
@@ -183,7 +250,15 @@ class HHClient:
             logger.error("vacancy_search_failed query=%r error=%s", query, exc)
             return results
         finally:
-            await page.close()
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception as exc:
+                    logger.warning(
+                        "vacancy_search_page_close_failed query=%r error=%s",
+                        query,
+                        exc,
+                    )
 
     async def read_vacancy(
         self,
@@ -217,7 +292,46 @@ class HHClient:
                 if await company_locator.is_visible()
                 else ""
             )
-            return VacancyDetails(summary, state, company, description)
+            company_url = _company_url(
+                summary.url,
+                await company_locator.get_attribute("href") if company else None,
+            )
+            employment_text = await _visible_text(
+                page,
+                '[data-qa="common-employment-text"]',
+                '[data-qa="vacancy-view-employment-mode"]',
+            )
+            work_format_text = await _visible_text(
+                page,
+                '[data-qa="work-formats-text"]',
+                '[data-qa="vacancy-view-employment-mode"]',
+            )
+            experience = await _visible_text(page, '[data-qa="vacancy-experience"]')
+            location = await _visible_text(
+                page,
+                '[data-qa="vacancy-view-location"]',
+                '[data-qa="vacancy-view-raw-address"]',
+            )
+            employment_form = _employment_form(employment_text)
+            work_format = _work_format(work_format_text)
+            if "unknown" in {employment_form, work_format}:
+                logger.warning(
+                    "vacancy_metadata_unknown job_id=%s employment=%s work_format=%s",
+                    summary.id,
+                    employment_form,
+                    work_format,
+                )
+            return VacancyDetails(
+                summary,
+                state,
+                company,
+                description,
+                employment_form=employment_form,
+                work_format=work_format,
+                location=location,
+                experience=experience or "unknown",
+                company_url=company_url,
+            )
         except Exception as exc:
             return VacancyDetails(summary, PageState.NETWORK_ERROR, error=str(exc))
         finally:
@@ -229,6 +343,49 @@ class HHClient:
                         "vacancy_page_close_failed job_id=%s error=%s",
                         summary.id,
                         exc,
+                    )
+
+    async def read_company_details(self, company_url: str) -> CompanyDetails:
+        if not company_url:
+            return CompanyDetails()
+        page = None
+        try:
+            page = await self.context.new_page()
+            await self._delay()
+            await page.goto(company_url, wait_until="domcontentloaded", timeout=30_000)
+            rating_text = await _visible_text(
+                page, '[data-qa="employer-review-small-widget-total-rating"]'
+            )
+            reviews_text = await _visible_text(
+                page,
+                '[data-qa="employer-review-small-widget-review-count-action"]',
+            )
+            try:
+                rating = float(rating_text.replace(",", "."))
+                if not 0 <= rating <= 5:
+                    rating = None
+            except ValueError:
+                rating = None
+            match = re.search(r"\d[\d\s\u00a0]*", reviews_text)
+            reviews_count = (
+                int(re.sub(r"\D", "", match.group())) if match else None
+            )
+            if rating is None and reviews_count is None:
+                logger.info("company_details_unavailable")
+            return CompanyDetails(rating, reviews_count)
+        except Exception as exc:
+            logger.warning(
+                "company_details_read_failed error_type=%s", type(exc).__name__
+            )
+            return CompanyDetails()
+        finally:
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception as exc:
+                    logger.warning(
+                        "company_details_page_close_failed error_type=%s",
+                        type(exc).__name__,
                     )
 
     async def _solve_captcha(

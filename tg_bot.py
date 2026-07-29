@@ -10,13 +10,21 @@ from pathlib import Path
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
     FSInputFile,
+    InputRichBlockDetails,
+    InputRichBlockDivider,
+    InputRichBlockParagraph,
+    InputRichBlockSectionHeading,
+    InputRichMessage,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    RichTextBold,
+    RichTextUrl,
 )
 
 from approval import ApprovalService
@@ -26,12 +34,24 @@ from database import Database, Vacancy
 
 logger = logging.getLogger(__name__)
 PRIVATE_REPLY = "This bot is private."
+FORMAT_LABELS = {
+    "REMOTE": "удалённо",
+    "HYBRID": "гибрид",
+    "OFFICE": "в офисе",
+    "unknown": "не указан",
+}
+EMPLOYMENT_LABELS = {
+    "PART": "частичная",
+    "FULL": "полная",
+    "unknown": "не указана",
+}
 
 
 @dataclass
 class AgentControl:
     paused: bool = False
     wake_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
 
 class TelegramService:
@@ -115,18 +135,51 @@ class TelegramService:
 
     async def _callback_handler(self, callback: CallbackQuery) -> None:
         if not self.authorized(callback.from_user.id):
-            await callback.answer(PRIVATE_REPLY, show_alert=True)
+            await self._answer_callback(callback, PRIVATE_REPLY, show_alert=True)
             return
-        action, job_id = (callback.data or "").split(":", 1)
+        action, separator, job_id = (callback.data or "").partition(":")
+        if not separator or action not in {"apply", "skip"} or not job_id:
+            await self._answer_callback(
+                callback, "Некорректное действие.", show_alert=True
+            )
+            return
         if action == "apply":
+            await self._answer_callback(callback, "Отклик обрабатывается.")
             result = await self.approval_service.approve_and_apply(
                 job_id, callback.from_user.id
             )
         else:
             result = self.approval_service.skip(job_id, callback.from_user.id)
-        await callback.answer(result.message, show_alert=not result.ok)
-        if result.ok and callback.message:
-            await callback.message.edit_reply_markup(reply_markup=None)
+            await self._answer_callback(
+                callback, result.message, show_alert=not result.ok
+            )
+        if not result.ok:
+            if action == "apply":
+                try:
+                    await self.notify(result.message)
+                except TelegramAPIError:
+                    logger.warning(
+                        "telegram_status_notification_failed job_id=%s", job_id
+                    )
+            return
+        if action == "skip":
+            logger.info("vacancy_skipped job_id=%s", job_id)
+        vacancy = self.database.get(job_id)
+        if vacancy and callback.message:
+            await self._edit_card(
+                callback.message,
+                vacancy,
+                "⏭ Пропущено" if action == "skip" else "✅ Отклик отправлен",
+            )
+
+    @staticmethod
+    async def _answer_callback(
+        callback: CallbackQuery, text: str, *, show_alert: bool = False
+    ) -> None:
+        try:
+            await callback.answer(text, show_alert=show_alert)
+        except TelegramAPIError:
+            logger.warning("telegram_callback_answer_failed")
 
     async def _text_handler(self, message: Message) -> None:
         if not self.authorized(message.from_user.id):
@@ -143,35 +196,181 @@ class TelegramService:
                 inline_keyboard=[
                     [
                         InlineKeyboardButton(
-                            text="Откликнуться", callback_data=f"apply:{vacancy.id}"
+                            text="✅ Откликнуться",
+                            style="success",
+                            callback_data=f"apply:{vacancy.id}",
                         ),
                         InlineKeyboardButton(
-                            text="Пропустить", callback_data=f"skip:{vacancy.id}"
+                            text="⏭ Пропустить",
+                            style="danger",
+                            callback_data=f"skip:{vacancy.id}",
                         ),
                     ]
                 ]
             )
-        confidence = "n/a" if vacancy.confidence is None else f"{vacancy.confidence:.0%}"
-        text = (
-            f"<b>{html.escape(vacancy.title)}</b>\n"
-            f"Company: {html.escape(vacancy.company or 'unknown')}\n"
-            f"<a href=\"{html.escape(vacancy.url, quote=True)}\">Open vacancy</a>\n\n"
-            f"Why it fits: {html.escape(vacancy.llm_reason)}\n"
-            f"Confidence: {confidence}\n\n"
-            f"<b>Cover letter</b>\n{html.escape(vacancy.cover_letter)}"
-        )
-        await self.bot.send_message(
-            chat_id=self.settings.tg_user_id,
-            text=text,
-            parse_mode="HTML",
-            reply_markup=keyboard,
-            disable_web_page_preview=True,
-        )
+        try:
+            await self.bot.send_rich_message(
+                chat_id=self.settings.tg_user_id,
+                rich_message=self._rich_card(vacancy),
+                reply_markup=keyboard,
+            )
+        except TelegramBadRequest:
+            logger.warning("telegram_rich_message_fallback job_id=%s", vacancy.id)
+            await self.bot.send_message(
+                chat_id=self.settings.tg_user_id,
+                text=self._html_card(vacancy),
+                parse_mode="HTML",
+                reply_markup=keyboard,
+                disable_web_page_preview=True,
+            )
         logger.info(
             "%s job_id=%s",
             "approval_requested" if include_actions else "preview_sent",
             vacancy.id,
         )
+
+    @staticmethod
+    def _confidence(vacancy: Vacancy) -> str:
+        return "нет данных" if vacancy.confidence is None else f"{vacancy.confidence:.0%}"
+
+    @staticmethod
+    def _rating(vacancy: Vacancy) -> str | None:
+        if vacancy.company_rating is None or vacancy.company_reviews_count is None:
+            return None
+        rating = f"{vacancy.company_rating:.1f}".replace(".", ",")
+        return f"★ {rating}/5 · {vacancy.company_reviews_count} отзывов"
+
+    @classmethod
+    def _rich_card(
+        cls, vacancy: Vacancy, status: str | None = None
+    ) -> InputRichMessage:
+        company_blocks = [
+            InputRichBlockParagraph(
+                text=[
+                    RichTextBold(text="Компания: "),
+                    vacancy.company or "не указана",
+                ]
+            ),
+            InputRichBlockParagraph(
+                text=[
+                    RichTextBold(text="Формат: "),
+                    FORMAT_LABELS.get(vacancy.work_format, vacancy.work_format),
+                ]
+            ),
+            InputRichBlockParagraph(
+                text=[
+                    RichTextBold(text="Занятость: "),
+                    EMPLOYMENT_LABELS.get(
+                        vacancy.employment_form, vacancy.employment_form
+                    ),
+                ]
+            ),
+            InputRichBlockParagraph(text="Источник: данные HH"),
+        ]
+        if rating := cls._rating(vacancy):
+            company_blocks.insert(
+                1,
+                InputRichBlockParagraph(
+                    text=[RichTextBold(text="Рейтинг HH: "), rating]
+                ),
+            )
+        blocks = [
+            InputRichBlockSectionHeading(text=vacancy.title, size=2),
+            InputRichBlockParagraph(
+                text=RichTextUrl(text="Открыть вакансию", url=vacancy.url)
+            ),
+            InputRichBlockDivider(),
+            InputRichBlockDetails(
+                summary="Компания и условия",
+                blocks=company_blocks,
+                is_open=True,
+            ),
+            InputRichBlockParagraph(
+                text=[RichTextBold(text="Почему мне подходит: "), vacancy.llm_reason]
+            ),
+            InputRichBlockParagraph(
+                text=[RichTextBold(text="Уверенность: "), cls._confidence(vacancy)]
+            ),
+            InputRichBlockDetails(
+                summary="Сопроводительное письмо",
+                blocks=[InputRichBlockParagraph(text=vacancy.cover_letter)],
+                is_open=False,
+            ),
+        ]
+        if status:
+            blocks.extend(
+                [
+                    InputRichBlockDivider(),
+                    InputRichBlockParagraph(text=RichTextBold(text=status)),
+                ]
+            )
+        return InputRichMessage(
+            skip_entity_detection=True,
+            blocks=blocks,
+        )
+
+    @classmethod
+    def _html_card(cls, vacancy: Vacancy, status: str | None = None) -> str:
+        rating = cls._rating(vacancy)
+        company_lines = [
+            "<b>Компания и условия</b>",
+            f"Компания: {html.escape(vacancy.company or 'не указана')}",
+        ]
+        if rating:
+            company_lines.append(f"Рейтинг HH: {rating}")
+        company_lines.extend(
+            [
+                "Формат: "
+                + html.escape(
+                    FORMAT_LABELS.get(vacancy.work_format, vacancy.work_format)
+                ),
+                "Занятость: "
+                + html.escape(
+                    EMPLOYMENT_LABELS.get(
+                        vacancy.employment_form, vacancy.employment_form
+                    )
+                ),
+                "Источник: данные HH",
+            ]
+        )
+        company_text = "\n".join(company_lines)
+        text = (
+            f"<b>{html.escape(vacancy.title)}</b>\n"
+            f"<a href=\"{html.escape(vacancy.url, quote=True)}\">Открыть вакансию</a>\n\n"
+            f"{company_text}\n\n"
+            f"Почему мне подходит: {html.escape(vacancy.llm_reason)}\n"
+            f"Уверенность: {cls._confidence(vacancy)}\n\n"
+            f"<b>Сопроводительное письмо</b>\n{html.escape(vacancy.cover_letter)}"
+        )
+        return text if not status else f"{text}\n\n<b>{html.escape(status)}</b>"
+
+    async def _edit_card(self, message: Any, vacancy: Vacancy, status: str) -> None:
+        try:
+            await message.edit_text(
+                rich_message=self._rich_card(vacancy, status),
+                reply_markup=None,
+            )
+            return
+        except TelegramBadRequest:
+            try:
+                await message.edit_text(
+                    text=self._html_card(vacancy, status),
+                    parse_mode="HTML",
+                    reply_markup=None,
+                    disable_web_page_preview=True,
+                )
+                return
+            except TelegramAPIError:
+                pass
+        except TelegramAPIError:
+            pass
+        logger.warning("telegram_card_update_failed job_id=%s", vacancy.id)
+        try:
+            await self.notify(status)
+        except TelegramAPIError:
+            logger.warning(
+                "telegram_status_notification_failed job_id=%s", vacancy.id
+            )
 
     async def notify(self, text: str) -> None:
         await self.bot.send_message(chat_id=self.settings.tg_user_id, text=text)

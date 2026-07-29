@@ -24,6 +24,7 @@ class CandidateProfile:
     name: str
     location: str
     desired_positions: tuple[str, ...]
+    target_levels: tuple[str, ...]
     experience_summary: str
     education: str
     technologies: tuple[str, ...]
@@ -41,6 +42,9 @@ class HHProfile:
     search_queries: tuple[str, ...]
     areas: tuple[str, ...]
     experience_filters: tuple[str, ...]
+    employment_forms: tuple[str, ...]
+    work_formats: tuple[str, ...]
+    hybrid_locations: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -129,7 +133,11 @@ def load_settings(
     profile_path: Path | str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> Settings:
-    values = {key: value for key, value in dotenv_values(env_path).items() if value is not None}
+    values = (
+        {key: value for key, value in dotenv_values(env_path).items() if value is not None}
+        if environ is None
+        else {}
+    )
     values.update(os.environ if environ is None else environ)
     errors: list[str] = []
 
@@ -278,6 +286,9 @@ def load_settings(
             name=_text(candidate_data, "name"),
             location=_text(candidate_data, "location"),
             desired_positions=_strings(candidate_data, "desired_positions"),
+            target_levels=tuple(
+                value.lower() for value in _strings(candidate_data, "target_levels")
+            ),
             experience_summary=_text(candidate_data, "experience_summary"),
             education=_text(candidate_data, "education"),
             technologies=_strings(candidate_data, "technologies"),
@@ -293,6 +304,13 @@ def load_settings(
             search_queries=_strings(hh_data, "search_queries"),
             areas=_strings(hh_data, "areas"),
             experience_filters=_strings(hh_data, "experience_filters"),
+            employment_forms=tuple(
+                value.upper() for value in _strings(hh_data, "employment_forms")
+            ),
+            work_formats=tuple(
+                value.upper() for value in _strings(hh_data, "work_formats")
+            ),
+            hybrid_locations=_strings(hh_data, "hybrid_locations"),
         )
         max_length_value = cover_data.get("max_length", 1800)
         if isinstance(max_length_value, bool) or not isinstance(max_length_value, int) or max_length_value <= 0:
@@ -305,20 +323,34 @@ def load_settings(
         )
     except TypeError as exc:
         errors.append(str(exc))
-        candidate = CandidateProfile("", "", (), "", "", (), (), "", "", (), (), "")
-        hh = HHProfile("", (), (), ())
+        candidate = CandidateProfile("", "", (), (), "", "", (), (), "", "", (), (), "")
+        hh = HHProfile("", (), (), (), (), (), ())
         cover_letter = CoverLetterProfile("ru", 1800, "professional")
 
     if not candidate.name:
         errors.append("candidate.name is required")
     if not candidate.desired_positions:
         errors.append("candidate.desired_positions must not be empty")
+    if not candidate.target_levels:
+        errors.append("candidate.target_levels must not be empty")
+    elif set(candidate.target_levels) - {"intern", "junior"}:
+        errors.append("candidate.target_levels supports only intern and junior")
     if not candidate.experience_summary:
         errors.append("candidate.experience_summary is required")
     if not hh.resume_name:
         errors.append("hh.resume_name is required")
     if not hh.search_queries:
         errors.append("hh.search_queries must not be empty")
+    if not hh.employment_forms:
+        errors.append("hh.employment_forms must not be empty")
+    elif set(hh.employment_forms) - {"PART"}:
+        errors.append("hh.employment_forms supports only PART")
+    if not hh.work_formats:
+        errors.append("hh.work_formats must not be empty")
+    elif set(hh.work_formats) - {"REMOTE", "HYBRID"}:
+        errors.append("hh.work_formats supports only REMOTE and HYBRID")
+    if "HYBRID" in hh.work_formats and not hh.hybrid_locations:
+        errors.append("hh.hybrid_locations must not be empty when HYBRID is enabled")
 
     settings = Settings(
         tg_bot_token=required("TG_BOT_TOKEN"),

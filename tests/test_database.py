@@ -94,6 +94,105 @@ def test_duplicate_discovery_is_rejected(tmp_path: Path) -> None:
     assert database.get("job-1").title == "Python developer"
 
 
+def test_company_details_and_conditions_survive_reopen(tmp_path: Path) -> None:
+    path = tmp_path / "agent.db"
+    database = Database(path)
+    database.init()
+
+    assert database.discover(
+        job_id="job-company",
+        title="Junior Python developer",
+        company="Example & Co",
+        company_url="https://hh.ru/employer/123",
+        url="https://hh.ru/vacancy/456",
+        description_hash="abc123",
+        search_query="Python junior",
+        employment_form="part",
+        work_format="remote",
+        discovered_at=NOW,
+    )
+    assert database.store_company_details("job-company", rating=4.7, reviews_count=128)
+
+    vacancy = Database(path).get("job-company")
+
+    assert vacancy is not None
+    assert vacancy.company_url == "https://hh.ru/employer/123"
+    assert vacancy.company_rating == 4.7
+    assert vacancy.company_reviews_count == 128
+    assert vacancy.employment_form == "part"
+    assert vacancy.work_format == "remote"
+
+
+def test_init_adds_company_columns_without_losing_existing_vacancy(tmp_path: Path) -> None:
+    path = tmp_path / "agent.db"
+    database = Database(path)
+    database.init()
+    with sqlite3.connect(path) as connection:
+        connection.execute("ALTER TABLE vacancies RENAME TO vacancies_before_company_fields")
+        connection.execute(
+            """
+            CREATE TABLE vacancies AS
+            SELECT id, title, company, url, description_hash, search_query,
+                   llm_decision, llm_reason, confidence, cover_letter, status,
+                   discovered_at, approval_requested_at, approval_expires_at,
+                   approved_at, applying_at, submit_attempted_at, applied_at,
+                   approver_id, permit_hash, error_text
+            FROM vacancies_before_company_fields
+            """
+        )
+        connection.execute("DROP TABLE vacancies_before_company_fields")
+        connection.execute(
+            """
+            INSERT INTO vacancies (
+                id, title, company, url, description_hash, search_query,
+                cover_letter, status, discovered_at, error_text
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "existing",
+                "Existing vacancy",
+                "Existing company",
+                "https://hh.ru/vacancy/1",
+                "hash",
+                "Python",
+                "",
+                VacancyStatus.DISCOVERED.value,
+                NOW.isoformat(),
+                "",
+            ),
+        )
+
+    database.init()
+    vacancy = database.get("existing")
+
+    assert vacancy is not None
+    assert vacancy.company == "Existing company"
+    assert vacancy.company_url == ""
+    assert vacancy.company_rating is None
+    assert vacancy.company_reviews_count is None
+    assert vacancy.employment_form == "unknown"
+    assert vacancy.work_format == "unknown"
+
+
+def test_unprocessed_discovered_returns_only_interrupted_rows(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    discover(database, "interrupted", letter="")
+    discover(database, "previewed", letter="")
+    assert database.store_analysis(
+        "previewed",
+        cover_letter="Letter",
+        llm_decision=True,
+        llm_reason="Profile matches",
+        confidence=0.8,
+    )
+    discover(database, "rejected", letter="")
+    assert database.transition(
+        "rejected", VacancyStatus.DISCOVERED, VacancyStatus.REJECTED_BY_FILTER
+    )
+
+    assert [row.id for row in database.unprocessed_discovered()] == ["interrupted"]
+
+
 def test_expired_pending_approval_cannot_be_approved(tmp_path: Path) -> None:
     database = make_database(tmp_path)
     discover(database)

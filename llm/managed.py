@@ -139,13 +139,14 @@ class ManagedLLMProvider:
 
     @staticmethod
     def _retry_delay(error: LLMError, attempt: int) -> float:
-        if (
-            isinstance(error, LLMRateLimitError)
-            and error.retry_after_seconds is not None
-            and math.isfinite(error.retry_after_seconds)
-            and error.retry_after_seconds >= 0
-        ):
-            return max(0.5, min(error.retry_after_seconds, 5.0))
+        if isinstance(error, LLMRateLimitError):
+            if (
+                error.retry_after_seconds is not None
+                and math.isfinite(error.retry_after_seconds)
+                and error.retry_after_seconds >= 0
+            ):
+                return max(15.0, min(error.retry_after_seconds, 300.0))
+            return 15.0
         return min(0.5 * (2**attempt), 5.0)
 
     async def close(self) -> None:

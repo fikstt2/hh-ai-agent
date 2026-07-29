@@ -5,7 +5,7 @@ import asyncio
 import hashlib
 import logging
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -21,7 +21,7 @@ from llm.factory import create_llm_provider
 from llm.types import LLMRequest
 from logging_setup import configure_logging
 from tg_bot import AgentControl, TelegramService
-from vacancy_filter import title_rejection_reason
+from vacancy_filter import vacancy_rejection_reason
 
 
 logger = logging.getLogger(__name__)
@@ -38,7 +38,11 @@ async def process_vacancy(
     now_factory: Callable[[], datetime] | None = None,
 ) -> None:
     now = (now_factory or (lambda: datetime.now(UTC)))()
-    if database.get(summary.id) is not None:
+    existing = database.get(summary.id)
+    if existing is not None and (
+        existing.status is not VacancyStatus.DISCOVERED
+        or existing.llm_decision is not None
+    ):
         return
     details = await hh_client.read_vacancy(summary, telegram.request_captcha)
     description_hash = (
@@ -46,17 +50,23 @@ async def process_vacancy(
         if details.description
         else ""
     )
-    if not database.discover(
-        job_id=summary.id,
-        title=summary.title,
-        company=details.company,
-        url=summary.url,
-        description_hash=description_hash,
-        search_query=summary.search_query,
-        discovered_at=now,
-    ):
-        return
-    logger.info("vacancy_discovered job_id=%s", summary.id)
+    if existing is None:
+        if not database.discover(
+            job_id=summary.id,
+            title=summary.title,
+            company=details.company,
+            company_url=details.company_url,
+            url=summary.url,
+            description_hash=description_hash,
+            search_query=summary.search_query,
+            employment_form=details.employment_form,
+            work_format=details.work_format,
+            discovered_at=now,
+        ):
+            return
+        logger.info("vacancy_discovered job_id=%s", summary.id)
+    else:
+        logger.info("vacancy_resumed job_id=%s", summary.id)
     if details.state is not PageState.VACANCY_LOADED:
         error = details.error or details.state.value
         database.transition(
@@ -70,21 +80,32 @@ async def process_vacancy(
         logger.error("vacancy_read_failed job_id=%s state=%s", summary.id, details.state.value)
         return
 
-    rejection = title_rejection_reason(
-        summary.title, settings.profile.candidate.excluded_positions
+    rejection = vacancy_rejection_reason(
+        title=summary.title,
+        employment_form=details.employment_form,
+        work_format=details.work_format,
+        location=details.location,
+        hybrid_locations=settings.profile.hh.hybrid_locations,
+        excluded_positions=settings.profile.candidate.excluded_positions,
     )
     if rejection:
         database.transition(
             summary.id,
             VacancyStatus.DISCOVERED,
             VacancyStatus.REJECTED_BY_FILTER,
-            llm_reason=f"Title matched excluded term: {rejection}",
+            llm_reason=rejection,
         )
         logger.info("vacancy_rejected job_id=%s source=filter", summary.id)
         return
 
-    suitability = await analyzer.assess(summary.title, details.description)
-    if not suitability.suitable:
+    suitability = await analyzer.assess(
+        summary.title, details.description, details.experience
+    )
+    if (
+        not suitability.suitable
+        or not suitability.role_match
+        or suitability.seniority not in settings.profile.candidate.target_levels
+    ):
         database.transition(
             summary.id,
             VacancyStatus.DISCOVERED,
@@ -95,6 +116,13 @@ async def process_vacancy(
         )
         logger.info("vacancy_rejected job_id=%s source=llm", summary.id)
         return
+
+    company_details = await hh_client.read_company_details(details.company_url)
+    database.store_company_details(
+        summary.id,
+        rating=company_details.rating,
+        reviews_count=company_details.reviews_count,
+    )
 
     letter = await analyzer.generate_cover_letter(summary.title, details.description)
     if not letter.strip():
@@ -137,11 +165,27 @@ async def agent_loop(
     telegram: TelegramService,
     control: AgentControl,
 ) -> None:
-    while True:
+    while not control.stop_event.is_set():
         if not control.paused:
             database.expire_pending(datetime.now(UTC))
+            for vacancy in database.unprocessed_discovered():
+                if control.stop_event.is_set():
+                    break
+                await process_vacancy(
+                    VacancySummary(
+                        vacancy.id,
+                        vacancy.title,
+                        vacancy.url,
+                        vacancy.search_query,
+                    ),
+                    settings,
+                    database,
+                    hh_client,
+                    analyzer,
+                    telegram,
+                )
             for query in settings.profile.hh.search_queries:
-                if control.paused:
+                if control.paused or control.stop_event.is_set():
                     break
                 summaries = await hh_client.search_vacancies(
                     query,
@@ -149,13 +193,15 @@ async def agent_loop(
                     settings.profile.hh.experience_filters,
                 )
                 for summary in summaries:
-                    if control.paused:
+                    if control.paused or control.stop_event.is_set():
                         break
                     await process_vacancy(
                         summary, settings, database, hh_client, analyzer, telegram
                     )
-            if not control.paused:
+            if not control.paused and not control.stop_event.is_set():
                 await hh_client.check_messages(telegram.notify)
+        if control.stop_event.is_set():
+            break
         try:
             await asyncio.wait_for(
                 control.wake_event.wait(), settings.check_interval_minutes * 60
@@ -164,6 +210,38 @@ async def agent_loop(
             pass
         finally:
             control.wake_event.clear()
+
+
+async def _run_services(
+    polling: Awaitable[None],
+    worker: Awaitable[None],
+    control: AgentControl,
+) -> None:
+    polling_task = asyncio.create_task(polling)
+    worker_task = asyncio.create_task(worker)
+    tasks = (polling_task, worker_task)
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if polling_task in done:
+            polling_error = (
+                None if polling_task.cancelled() else polling_task.exception()
+            )
+            logger.info("agent_stopping")
+            control.stop_event.set()
+            control.wake_event.set()
+            if not worker_task.done():
+                await worker_task
+            else:
+                worker_task.result()
+            if polling_error is not None:
+                raise polling_error
+        else:
+            worker_task.result()
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def run(settings: Settings) -> None:
@@ -186,9 +264,10 @@ async def run(settings: Settings) -> None:
             settings, database, approval_service, control
         )
         analyzer = VacancyAnalyzer(settings, llm_provider)
-        await asyncio.gather(
+        await _run_services(
             telegram.start_polling(),
             agent_loop(settings, database, hh_client, analyzer, telegram, control),
+            control,
         )
     finally:
         try:

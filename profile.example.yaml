@@ -2,6 +2,7 @@ candidate:
   name: ""
   location: ""
   desired_positions: []
+  target_levels: ["intern", "junior"]
   experience_summary: ""
   education: ""
   technologies: []
@@ -17,6 +18,9 @@ hh:
   search_queries: []
   areas: []
   experience_filters: []
+  employment_forms: ["PART"]
+  work_formats: ["REMOTE", "HYBRID"]
+  hybrid_locations: []
 
 cover_letter:
   language: "ru"

@@ -151,15 +151,23 @@ BROWSER_PROFILE_DIR=.browser-profile
 
   - `candidate.name`;
   - хотя бы один элемент `candidate.desired_positions`;
+  - `candidate.target_levels` со значениями `intern` и/или `junior`;
   - `candidate.experience_summary`;
   - `hh.resume_name` точно как на HH.ru;
-  - хотя бы один элемент `hh.search_queries`.
+  - хотя бы один элемент `hh.search_queries`;
+  - `hh.employment_forms: ["PART"]`;
+  - `hh.work_formats` со значениями `REMOTE`, `HYBRID` либо обоими;
+  - непустой `hh.hybrid_locations`, если выбран `HYBRID`.
 
 - [ ] Заполните только правдивыми данными остальные поля:
   `candidate.location`, `education`, `technologies`, `projects`, `github_url`,
   `salary_expectation`, `work_format`, `excluded_positions`,
   `additional_information`, а также `hh.areas`, `experience_filters` и
   `cover_letter`.
+
+- [ ] Убедитесь, что все направления рассчитаны только на стажировку/junior и
+  частичную занятость. Неизвестная занятость/формат будут отклонены; удалённые
+  вакансии разрешены по стране, гибрид — только в `hh.hybrid_locations`.
 
 - [ ] Проверьте, что локальные файлы игнорируются Git:
 

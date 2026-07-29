@@ -25,6 +25,7 @@ VALID_PROFILE = {
         "name": "Test Candidate",
         "location": "Moscow",
         "desired_positions": ["Python developer"],
+        "target_levels": ["intern", "junior"],
         "experience_summary": "Built internal Python services.",
         "education": "",
         "technologies": ["Python", "SQLite"],
@@ -40,6 +41,9 @@ VALID_PROFILE = {
         "search_queries": ["Python developer"],
         "areas": ["1"],
         "experience_filters": ["between1And3"],
+        "employment_forms": ["PART"],
+        "work_formats": ["REMOTE", "HYBRID"],
+        "hybrid_locations": ["Moscow"],
     },
     "cover_letter": {
         "language": "ru",
@@ -69,7 +73,26 @@ def test_load_settings_uses_safe_defaults(tmp_path: Path) -> None:
     assert settings.browser_profile_dir.name == ".browser-profile"
     assert settings.tg_user_id == 123456
     assert settings.profile.candidate.name == "Test Candidate"
+    assert settings.profile.candidate.target_levels == ("intern", "junior")
     assert settings.profile.hh.search_queries == ("Python developer",)
+    assert settings.profile.hh.employment_forms == ("PART",)
+    assert settings.profile.hh.work_formats == ("REMOTE", "HYBRID")
+
+
+def test_explicit_environment_does_not_inherit_local_dotenv(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "LLM_PROVIDER=mistral\nMISTRAL_API_KEY=local-secret\n",
+        encoding="utf-8",
+    )
+
+    settings = load_settings(
+        env_path=env_path,
+        profile_path=write_profile(tmp_path),
+        environ=VALID_ENV,
+    )
+
+    assert settings.llm.provider == "ollama"
 
 
 @pytest.mark.parametrize(
@@ -142,3 +165,54 @@ def test_load_settings_aggregates_required_profile_errors(tmp_path: Path) -> Non
 def test_load_settings_rejects_missing_profile_file(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="profile file not found"):
         load_settings(profile_path=tmp_path / "missing.yaml", environ=VALID_ENV)
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value", "message"),
+    [
+        (
+            "candidate",
+            "target_levels",
+            [],
+            "candidate.target_levels must not be empty",
+        ),
+        (
+            "candidate",
+            "target_levels",
+            ["middle"],
+            "candidate.target_levels supports only intern and junior",
+        ),
+        (
+            "hh",
+            "employment_forms",
+            ["FULL"],
+            "hh.employment_forms supports only PART",
+        ),
+        (
+            "hh",
+            "work_formats",
+            ["OFFICE"],
+            "hh.work_formats supports only REMOTE and HYBRID",
+        ),
+        (
+            "hh",
+            "hybrid_locations",
+            [],
+            "hh.hybrid_locations must not be empty when HYBRID is enabled",
+        ),
+    ],
+)
+def test_load_settings_rejects_invalid_selection_policy(
+    tmp_path: Path,
+    section: str,
+    key: str,
+    value: list[str],
+    message: str,
+) -> None:
+    profile = {
+        **VALID_PROFILE,
+        section: {**VALID_PROFILE[section], key: value},
+    }
+
+    with pytest.raises(ConfigError, match=message):
+        load_settings(profile_path=write_profile(tmp_path, profile), environ=VALID_ENV)
