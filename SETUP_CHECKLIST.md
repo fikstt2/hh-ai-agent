@@ -89,13 +89,25 @@ LLM_MODEL=llama3
 OLLAMA_URL=http://localhost:11434/api/generate
 ```
 
-- [ ] Либо для Mistral создайте отдельный API key и задайте:
+- [ ] Либо для Mistral сгенерируйте master key:
+
+```bash
+python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
+```
+
+- [ ] Сохраните его в `.env` и не меняйте при ротации API-ключей:
 
 ```ini
 LLM_PROVIDER=mistral
 LLM_MODEL=mistral-small-latest
-MISTRAL_API_KEY=replace_me
+MISTRAL_KEYS_MASTER_KEY=
+MISTRAL_API_KEY=
 ```
+
+- [ ] При первом обновлении оставьте старый `MISTRAL_API_KEY` только на
+  первый запуск. После импорта удалите его из `.env`.
+- [ ] Храните backup `MISTRAL_KEYS_MASTER_KEY`: без него сохранённые ключи
+  нельзя расшифровать.
 
 - [ ] Либо для проверенного вами `/chat/completions` endpoint задайте:
 
@@ -182,6 +194,15 @@ git check-ignore .env profile.yaml .browser-profile state.json agent.db
 ```bash
 python3 main.py --check-config
 ```
+
+- [ ] Если выбран Mistral, после первого запуска откройте `/mistral_keys`:
+  импортированный ключ должен быть показан только как `····xxxx`.
+- [ ] Выполните проверку импортированного ключа. Она делает один
+  минимальный реальный запрос и расходует одну локальную дневную квоту.
+- [ ] После подтверждённого импорта удалите `MISTRAL_API_KEY` из `.env`, но не
+  меняйте `MISTRAL_KEYS_MASTER_KEY`.
+- [ ] Новые ключи добавляйте, проверяйте и удаляйте только через
+  private-меню `/mistral_keys`; удаление требует подтверждения.
 
 - [ ] Выполните один минимальный запрос к выбранному LLM. Он не запускает
   браузер/Telegram, но учитывается в дневной SQLite-квоте:

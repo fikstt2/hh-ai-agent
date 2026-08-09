@@ -154,15 +154,42 @@ OLLAMA_URL=http://localhost:11434/api/generate
 
 ### Mistral
 
-Используется официальный SDK `mistralai==2.7.0`. Создайте отдельный API key в
-Mistral, храните его только в `.env` и выберите доступную вашему аккаунту модель:
+Используется официальный SDK `mistralai==2.7.0`. Ключи хранятся в SQLite
+только в зашифрованном виде. Сначала сгенерируйте master key:
+
+```bash
+python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
+```
+
+Сохраните выведенное значение как `MISTRAL_KEYS_MASTER_KEY`. Не меняйте его при
+ротации API-ключей: потеря master key сделает сохранённые ключи
+нерасшифровываемыми.
+
+Для первого обновления оставьте старый `MISTRAL_API_KEY` на один запуск:
 
 ```ini
 LLM_PROVIDER=mistral
 LLM_MODEL=mistral-small-latest
-MISTRAL_API_KEY=replace_me
+MISTRAL_KEYS_MASTER_KEY=
+MISTRAL_API_KEY=
 MISTRAL_BASE_URL=
 ```
+
+Проверьте конфигурацию и запустите агента:
+
+```bash
+python3 main.py --check-config
+python3 main.py
+```
+
+Затем откройте в private Telegram-боте `/mistral_keys`, убедитесь, что
+импортированный ключ показан только как `····xxxx`, и выполните его
+проверку. После подтверждённого импорта удалите `MISTRAL_API_KEY` из `.env`,
+не меняя `MISTRAL_KEYS_MASTER_KEY`. Дальше добавляйте, проверяйте и удаляйте
+ключи только через это меню. Удаление требует отдельного подтверждения.
+
+Ручная проверка делает минимальный реальный запрос к Mistral и расходует одну
+локальную дневную SQLite-квоту.
 
 Пустой `MISTRAL_BASE_URL` использует официальный endpoint SDK. Нестандартный URL
 разрешён только по HTTPS. При Mistral локальный профиль и текст вакансии уходят
