@@ -130,6 +130,91 @@ def matching_details() -> VacancyDetails:
     )
 
 
+def test_run_shares_mistral_manager_and_assigns_telegram_notifier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_settings = settings(tmp_path, "approval")
+    captured: dict[str, object] = {}
+
+    class FakeBackend:
+        async def start(self):
+            return object()
+
+        async def close(self):
+            return None
+
+    class FakeMistralManager:
+        def __init__(self):
+            self.notifier = None
+
+        def set_notifier(self, notifier):
+            self.notifier = notifier
+
+        async def close(self):
+            return None
+
+    manager = FakeMistralManager()
+
+    class FakeHHClient:
+        def __init__(self, *_args):
+            pass
+
+        async def ensure_login(self) -> bool:
+            return True
+
+    class FakeAnalyzer:
+        def __init__(self, _settings, provider):
+            captured["analyzer_provider"] = provider
+
+        def validate_manual_cover_letter(self, text):
+            return text
+
+        async def rewrite_cover_letter(self, *_args):
+            return "rewritten"
+
+    class FakeTelegramService:
+        def __init__(
+            self,
+            _settings,
+            _database,
+            _approval_service,
+            _control,
+            *,
+            mistral_keys,
+            **_kwargs,
+        ):
+            captured["telegram"] = self
+            captured["telegram_manager"] = mistral_keys
+
+        async def notify(self, _text: str) -> None:
+            return None
+
+        async def start_polling(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    async def stop_before_services_start(polling, worker, _control) -> None:
+        polling.close()
+        worker.close()
+
+    monkeypatch.setattr(main_module, "MistralKeyManager", FakeMistralManager, raising=False)
+    monkeypatch.setattr(main_module, "create_browser_backend", lambda _settings: FakeBackend())
+    monkeypatch.setattr(main_module, "create_llm_provider", lambda *_args: manager)
+    monkeypatch.setattr(main_module, "HHClient", FakeHHClient)
+    monkeypatch.setattr(main_module, "VacancyAnalyzer", FakeAnalyzer)
+    monkeypatch.setattr(main_module, "TelegramService", FakeTelegramService)
+    monkeypatch.setattr(main_module, "_run_services", stop_before_services_start)
+
+    asyncio.run(main_module.run(app_settings))
+
+    telegram = captured["telegram"]
+    assert captured["analyzer_provider"] is manager
+    assert captured["telegram_manager"] is manager
+    assert manager.notifier == telegram.notify
+
+
 def test_dry_run_records_and_previews_without_pending_actions(tmp_path: Path) -> None:
     app_settings = settings(tmp_path, "dry_run")
     database = Database(app_settings.database_path)
