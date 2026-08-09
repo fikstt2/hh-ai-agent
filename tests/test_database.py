@@ -33,7 +33,6 @@ def discover(database: Database, job_id: str = "job-1", letter: str = "Letter") 
             llm_reason="Profile matches",
             confidence=0.8,
             now=NOW,
-            ttl_minutes=30,
         )
 
 
@@ -44,6 +43,7 @@ def approve(database: Database, job_id: str = "job-1", letter: str = "Letter") -
         telegram_user_id=42,
         expected_user_id=42,
         now=NOW + timedelta(minutes=1),
+        ttl_minutes=30,
     )
     assert token
     return token
@@ -76,6 +76,17 @@ def test_status_transitions_are_conditional_and_terminal(tmp_path: Path) -> None
         "job-1", VacancyStatus.DISCOVERED, VacancyStatus.PENDING_APPROVAL
     )
     assert database.get("job-1").status is VacancyStatus.REJECTED_BY_FILTER
+
+
+def test_cover_letter_updates_only_while_pending(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    discover(database)
+
+    assert database.update_pending_cover_letter("job-1", "Новая версия.")
+    assert database.get("job-1").cover_letter == "Новая версия."
+    assert database.skip("job-1", 42, 42)
+    assert not database.update_pending_cover_letter("job-1", "Поздняя версия.")
+    assert database.get("job-1").cover_letter == "Новая версия."
 
 
 def test_duplicate_discovery_is_rejected(tmp_path: Path) -> None:
@@ -143,6 +154,63 @@ def test_fit_summary_survives_reopen(tmp_path: Path) -> None:
     assert vacancy is not None
     assert vacancy.llm_reason == "Internal filter reason."
     assert vacancy.fit_summary == "Опыт: backend-сервисы.\nФормат: удалённо."
+
+
+def test_search_run_survives_reopen_with_aggregated_reasons(tmp_path: Path) -> None:
+    path = tmp_path / "agent.db"
+    database = Database(path)
+    database.init()
+
+    database.save_search_run(
+        started_at=NOW,
+        finished_at=NOW + timedelta(seconds=12),
+        state="completed",
+        query_count=2,
+        found_results=9,
+        new_vacancies=4,
+        duplicates=5,
+        rejected_by_filter=2,
+        rejected_by_llm=2,
+        telegram_cards=0,
+        error_count=1,
+        rejection_reasons={"metadata_unknown": 2},
+        error_reasons={"network_error": 1},
+        last_safe_error="network_error",
+    )
+
+    run = Database(path).latest_search_run()
+
+    assert run is not None
+    assert run.state == "completed"
+    assert run.found_results == 9
+    assert run.rejection_reasons == {"metadata_unknown": 2}
+    assert run.error_reasons == {"network_error": 1}
+
+
+def test_search_run_can_record_notification_error(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    run_id = database.save_search_run(
+        started_at=NOW,
+        finished_at=NOW,
+        state="completed",
+        query_count=1,
+        found_results=0,
+        new_vacancies=0,
+        duplicates=0,
+        rejected_by_filter=0,
+        rejected_by_llm=0,
+        telegram_cards=0,
+        error_count=0,
+        rejection_reasons={},
+        error_reasons={},
+    )
+
+    assert database.record_search_run_error(run_id, "telegram_error")
+    run = database.latest_search_run()
+    assert run is not None
+    assert run.error_count == 1
+    assert run.error_reasons == {"telegram_error": 1}
+    assert run.last_safe_error == "telegram_error"
 
 
 def test_init_adds_company_columns_without_losing_existing_vacancy(tmp_path: Path) -> None:
@@ -216,20 +284,34 @@ def test_unprocessed_discovered_returns_only_interrupted_rows(tmp_path: Path) ->
     assert [row.id for row in database.unprocessed_discovered()] == ["interrupted"]
 
 
-def test_expired_pending_approval_cannot_be_approved(tmp_path: Path) -> None:
+def test_pending_card_does_not_expire_before_user_click(tmp_path: Path) -> None:
     database = make_database(tmp_path)
     discover(database)
 
-    token = database.approve(
-        job_id="job-1",
-        telegram_user_id=42,
-        expected_user_id=42,
-        now=NOW + timedelta(minutes=31),
-    )
+    assert database.get("job-1").approval_expires_at is None
+    assert database.expire_approved(NOW + timedelta(days=1)) == 0
+    assert database.get("job-1").status is VacancyStatus.PENDING_APPROVAL
 
-    assert token is None
+
+def test_approval_click_starts_permission_ttl(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    discover(database)
+
+    permit = database.approve("job-1", 42, 42, NOW + timedelta(hours=8), 30)
+
+    assert permit
+    vacancy = database.get("job-1")
+    assert vacancy.status is VacancyStatus.APPROVED
+    assert vacancy.approval_expires_at == (NOW + timedelta(hours=8, minutes=30)).isoformat()
+
+
+def test_expired_row_is_not_resurrected(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    discover(database)
+
+    assert database.transition("job-1", VacancyStatus.PENDING_APPROVAL, VacancyStatus.EXPIRED)
+    assert database.approve("job-1", 42, 42, NOW, 30) is None
     assert database.get("job-1").status is VacancyStatus.EXPIRED
-
 
 def test_foreign_user_cannot_approve_or_skip(tmp_path: Path) -> None:
     database = make_database(tmp_path)
@@ -241,6 +323,7 @@ def test_foreign_user_cannot_approve_or_skip(tmp_path: Path) -> None:
             telegram_user_id=99,
             expected_user_id=42,
             now=NOW + timedelta(minutes=1),
+            ttl_minutes=30,
         )
         is None
     )
@@ -285,11 +368,9 @@ def test_empty_letter_and_expired_permission_are_blocked(tmp_path: Path) -> None
         llm_reason="Profile matches",
         confidence=0.8,
         now=NOW,
-        ttl_minutes=30,
     )
-    empty_token = empty_database.approve("job-1", 42, 42, NOW + timedelta(minutes=1))
-    assert empty_token
-    assert not claim(empty_database, "job-1", empty_token).allowed
+    assert empty_database.approve("job-1", 42, 42, NOW + timedelta(minutes=1), 30) is None
+    assert empty_database.get("job-1").status is VacancyStatus.PENDING_APPROVAL
 
     expired_database = Database(tmp_path / "expired.db")
     expired_database.init()

@@ -400,6 +400,168 @@ def test_unsafe_cover_letter_forms_are_rejected(tmp_path: Path, raw: str) -> Non
     )
 
 
+@pytest.mark.parametrize(
+    ("preset", "instruction"),
+    [
+        ("shorter", "approximately 30 percent shorter"),
+        ("professional", "calm professional tone"),
+        ("simpler", "short natural sentences"),
+        ("concrete", "remove generic claims"),
+    ],
+)
+def test_rewrite_uses_fixed_preset_and_current_letter(
+    tmp_path: Path, preset: str, instruction: str
+) -> None:
+    vacancy_analyzer, adapter = analyzer(
+        tmp_path, [response("Здравствуйте!\n\nРаботал с Python.")]
+    )
+
+    result = asyncio.run(
+        vacancy_analyzer.rewrite_cover_letter(
+            "Текущая сохранённая версия.", "Junior Python", "Example", preset
+        )
+    )
+
+    payload = json.loads(adapter.requests[0].user_content)
+    assert payload["current_letter"] == "Текущая сохранённая версия."
+    assert instruction in adapter.requests[0].system_instructions
+    assert result == "Здравствуйте!\n\nРаботал с Python."
+
+
+def test_unknown_rewrite_preset_fails_without_llm_call(tmp_path: Path) -> None:
+    vacancy_analyzer, adapter = analyzer(tmp_path, [])
+
+    assert (
+        asyncio.run(
+            vacancy_analyzer.rewrite_cover_letter("Текст.", "Role", "Co", "freeform")
+        )
+        == ""
+    )
+    assert adapter.requests == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "# Здравствуйте!",
+        "Слишком длинное письмо.",
+        "Смотрите https://unconfigured.example/profile.",
+    ],
+)
+def test_validate_manual_cover_letter_rejects_unsafe_raw_text(
+    tmp_path: Path, raw: str
+) -> None:
+    max_length = 10 if raw == "Слишком длинное письмо." else 1800
+    vacancy_analyzer, _ = analyzer(tmp_path, [], max_length=max_length)
+
+    assert vacancy_analyzer.validate_manual_cover_letter(raw) == ""
+
+
+def test_validate_manual_cover_letter_only_strips_outer_whitespace(
+    tmp_path: Path,
+) -> None:
+    vacancy_analyzer, _ = analyzer(tmp_path, [])
+    raw = "  Здравствуйте!  \n\n  Работал с Python.  \n"
+
+    assert vacancy_analyzer.validate_manual_cover_letter(raw) == raw.strip()
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "_x._",
+        "*x.*",
+        "~~x.~~",
+        "Заголовок\n====\nГотовый текст.",
+        "[profile]: https://allowed.example/profile.\nГотовый текст.",
+    ],
+)
+def test_validate_manual_cover_letter_rejects_short_and_reference_markdown(
+    tmp_path: Path, raw: str
+) -> None:
+    profile = {
+        **VALID_PROFILE,
+        "candidate": {
+            **VALID_PROFILE["candidate"],
+            "github_url": "https://allowed.example/profile",
+        },
+    }
+    vacancy_analyzer, _ = analyzer(tmp_path, [], profile=profile)
+
+    assert vacancy_analyzer.validate_manual_cover_letter(raw) == ""
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "_x._",
+        "*x.*",
+        "~~x.~~",
+        "Заголовок\n====\nГотовый текст.",
+        "[profile]: https://allowed.example/profile.\nГотовый текст.",
+    ],
+)
+def test_rewrite_retries_when_response_uses_short_or_reference_markdown(
+    tmp_path: Path, raw: str
+) -> None:
+    profile = {
+        **VALID_PROFILE,
+        "candidate": {
+            **VALID_PROFILE["candidate"],
+            "github_url": "https://allowed.example/profile",
+        },
+    }
+    vacancy_analyzer, adapter = analyzer(
+        tmp_path,
+        [response(raw), response("Здравствуйте!\n\nРаботал с Python.")],
+        profile=profile,
+    )
+
+    assert (
+        asyncio.run(
+            vacancy_analyzer.rewrite_cover_letter("Текст.", "Role", "Co", "shorter")
+        )
+        == "Здравствуйте!\n\nРаботал с Python."
+    )
+    assert [request.operation for request in adapter.requests] == [
+        "cover_letter_rewrite",
+        "cover_letter_rewrite_correction",
+    ]
+
+
+def test_rewrite_retries_once_after_invalid_result(tmp_path: Path) -> None:
+    vacancy_analyzer, adapter = analyzer(
+        tmp_path,
+        [response("# Markdown"), response("Здравствуйте!\n\nРаботал с Python.")],
+    )
+
+    result = asyncio.run(
+        vacancy_analyzer.rewrite_cover_letter("Текст.", "Role", "Co", "shorter")
+    )
+
+    assert result == "Здравствуйте!\n\nРаботал с Python."
+    assert [request.operation for request in adapter.requests] == [
+        "cover_letter_rewrite",
+        "cover_letter_rewrite_correction",
+    ]
+
+
+def test_rewrite_fails_closed_after_second_invalid_result(tmp_path: Path) -> None:
+    vacancy_analyzer, adapter = analyzer(
+        tmp_path, [response("# Markdown"), response("Снова без окончания")]
+    )
+
+    assert (
+        asyncio.run(
+            vacancy_analyzer.rewrite_cover_letter("Текст.", "Role", "Co", "shorter")
+        )
+        == ""
+    )
+    assert len(adapter.requests) == 2
+
+
 def test_markdown_letter_is_converted_to_plain_text(tmp_path: Path) -> None:
     github_url = "https://allowed.example/profile"
     profile = {

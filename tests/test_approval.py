@@ -55,11 +55,13 @@ class FakeApplicationPage:
         fail_navigation: bool = False,
         success_visible: bool = True,
         employer_questions: bool = False,
+        cover_letter_visible: bool = True,
         response_still_available: bool = False,
     ):
         self.fail_navigation = fail_navigation
         self.success_visible = success_visible
         self.employer_questions = employer_questions
+        self.cover_letter_visible = cover_letter_visible
         self.response_still_available = response_still_available
         self.clicks: list[str] = []
         self.selectors: list[str] = []
@@ -86,7 +88,7 @@ class FakeApplicationPage:
         if "letter-toggle" in selector or "сопроводительное" in selector:
             return FakeLocator(False)
         if selector in {"textarea", 'textarea:not([name^="task_"])'}:
-            return FakeLocator(True)
+            return FakeLocator(self.cover_letter_visible)
         if "vacancy-response-submit" in selector:
             return FakeLocator(True, self.clicks, "final_submit")
         return FakeLocator(False)
@@ -142,8 +144,16 @@ def pending(database: Database, job_id: str = "job-1", letter: str = "Letter") -
         llm_reason="Relevant",
         confidence=0.9,
         now=NOW,
-        ttl_minutes=30,
     )
+
+
+class RecordingSender:
+    def __init__(self):
+        self.permissions: list[ApplicationPermission] = []
+
+    async def submit_application(self, permission: ApplicationPermission) -> bool:
+        self.permissions.append(permission)
+        return True
 
 
 @pytest.mark.parametrize("backend", ["cloakbrowser", "playwright"])
@@ -154,7 +164,7 @@ def test_dry_run_blocks_low_level_send_independently_of_backend(
     database = Database(app_settings.database_path)
     database.init()
     pending(database)
-    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1))
+    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1), 30)
     assert token
     client = HHClient(
         NeverPageContext(),
@@ -228,6 +238,36 @@ def test_approval_service_is_the_valid_path_to_physical_submit(tmp_path: Path) -
     assert database.get("job-1").status is VacancyStatus.APPLIED
 
 
+def test_late_pending_card_click_reaches_sender_and_starts_configured_ttl(
+    tmp_path: Path,
+) -> None:
+    app_settings = settings(
+        tmp_path,
+        APP_MODE="approval",
+        ENABLE_REAL_APPLY="true",
+        TG_USER_ID="42",
+        APPROVAL_TTL_MINUTES="7",
+    )
+    database = Database(app_settings.database_path)
+    database.init()
+    pending(database)
+    sender = RecordingSender()
+    service = ApprovalService(
+        app_settings,
+        database,
+        sender,
+        now_factory=lambda: NOW + timedelta(hours=8),
+    )
+
+    result = asyncio.run(service.approve_and_apply("job-1", 42))
+
+    assert result.ok
+    assert [permission.job_id for permission in sender.permissions] == ["job-1"]
+    assert database.get("job-1").approval_expires_at == (
+        NOW + timedelta(hours=8, minutes=7)
+    ).isoformat()
+
+
 def test_browser_error_after_claim_becomes_apply_failed(tmp_path: Path) -> None:
     app_settings = settings(
         tmp_path, APP_MODE="approval", ENABLE_REAL_APPLY="true", TG_USER_ID="42"
@@ -235,7 +275,7 @@ def test_browser_error_after_claim_becomes_apply_failed(tmp_path: Path) -> None:
     database = Database(app_settings.database_path)
     database.init()
     pending(database)
-    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1))
+    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1), 30)
     assert token
     page = FakeApplicationPage(fail_navigation=True)
     client = HHClient(
@@ -264,7 +304,7 @@ def test_page_creation_error_after_claim_becomes_apply_failed(tmp_path: Path) ->
     database = Database(app_settings.database_path)
     database.init()
     pending(database)
-    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1))
+    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1), 30)
     assert token
     client = HHClient(
         FailingApplicationContext(),
@@ -292,7 +332,7 @@ def test_missing_explicit_success_signal_fails_closed(tmp_path: Path) -> None:
     database = Database(app_settings.database_path)
     database.init()
     pending(database)
-    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1))
+    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1), 30)
     assert token
     page = FakeApplicationPage(success_visible=False)
     client = HHClient(
@@ -320,7 +360,7 @@ def test_employer_questionnaire_blocks_submit(tmp_path: Path) -> None:
     database = Database(app_settings.database_path)
     database.init()
     pending(database)
-    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1))
+    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1), 30)
     assert token
     page = FakeApplicationPage(employer_questions=True)
     client = HHClient(
@@ -338,7 +378,72 @@ def test_employer_questionnaire_blocks_submit(tmp_path: Path) -> None:
 
     assert not sent
     assert page.clicks == ["open_response"]
-    assert database.get("job-1").status is VacancyStatus.APPLY_FAILED
+    vacancy = database.get("job-1")
+    assert vacancy.status is VacancyStatus.APPLY_FAILED
+    assert vacancy.error_text == "manual_application_required:employer_questionnaire"
+
+
+def test_missing_cover_letter_field_blocks_submit_with_safe_reason(
+    tmp_path: Path,
+) -> None:
+    app_settings = settings(
+        tmp_path, APP_MODE="approval", ENABLE_REAL_APPLY="true", TG_USER_ID="42"
+    )
+    database = Database(app_settings.database_path)
+    database.init()
+    pending(database)
+    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1), 30)
+    assert token
+    page = FakeApplicationPage(cover_letter_visible=False)
+    client = HHClient(
+        FakeApplicationContext(page),
+        app_settings,
+        database,
+        ApprovalGuard(app_settings, database, now_factory=lambda: NOW + timedelta(minutes=2)),
+        sleep=no_sleep,
+        now_factory=lambda: NOW + timedelta(minutes=3),
+    )
+
+    sent = asyncio.run(
+        client.submit_application(ApplicationPermission("job-1", token, 42))
+    )
+
+    vacancy = database.get("job-1")
+    assert not sent
+    assert page.clicks == ["open_response"]
+    assert vacancy.status is VacancyStatus.APPLY_FAILED
+    assert vacancy.error_text == "manual_application_required:cover_letter_field_unavailable"
+
+
+def test_manual_application_failure_returns_reason_and_vacancy_url(
+    tmp_path: Path,
+) -> None:
+    app_settings = settings(
+        tmp_path, APP_MODE="approval", ENABLE_REAL_APPLY="true", TG_USER_ID="42"
+    )
+    database = Database(app_settings.database_path)
+    database.init()
+    pending(database)
+    client = HHClient(
+        FakeApplicationContext(FakeApplicationPage(employer_questions=True)),
+        app_settings,
+        database,
+        ApprovalGuard(app_settings, database, now_factory=lambda: NOW + timedelta(minutes=2)),
+        sleep=no_sleep,
+        now_factory=lambda: NOW + timedelta(minutes=3),
+    )
+    service = ApprovalService(
+        app_settings,
+        database,
+        client,
+        now_factory=lambda: NOW + timedelta(minutes=1),
+    )
+
+    result = asyncio.run(service.approve_and_apply("job-1", 42))
+
+    assert not result.ok
+    assert "анкету работодателя" in result.message
+    assert "https://example.com/vacancy/job-1" in result.message
 
 
 def test_success_marker_without_hh_confirmation_fails_closed(tmp_path: Path) -> None:
@@ -348,7 +453,7 @@ def test_success_marker_without_hh_confirmation_fails_closed(tmp_path: Path) -> 
     database = Database(app_settings.database_path)
     database.init()
     pending(database)
-    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1))
+    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=1), 30)
     assert token
     page = FakeApplicationPage(response_still_available=True)
     client = HHClient(
@@ -378,7 +483,7 @@ def test_permission_is_rechecked_for_expiry_immediately_before_submit(
     database = Database(app_settings.database_path)
     database.init()
     pending(database)
-    token = database.approve("job-1", 42, 42, NOW + timedelta(minutes=29))
+    token = database.approve("job-1", 42, 42, NOW, 30)
     assert token
     page = FakeApplicationPage()
     client = HHClient(

@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -284,7 +285,8 @@ def test_search_page_creation_failure_returns_no_results(tmp_path: Path) -> None
 
     result = asyncio.run(client.search_vacancies("Python", (), ()))
 
-    assert result == []
+    assert result.summaries == []
+    assert result.error_reason == "search_error:RuntimeError"
 
 
 def test_search_uses_configured_employment_and_work_format(tmp_path: Path) -> None:
@@ -352,9 +354,129 @@ def test_search_ignores_ad_redirects_without_numeric_vacancy_id(
 
     result = asyncio.run(client.search_vacancies("DevOps", (), ()))
 
-    assert [(item.id, item.title) for item in result] == [
+    assert [(item.id, item.title) for item in result.summaries] == [
         ("135006927", "Стажёр DevOps")
     ]
+
+
+def test_search_counts_found_new_and_existing_results(tmp_path: Path) -> None:
+    settings = replace(
+        load_settings(profile_path=write_profile(tmp_path), environ=VALID_ENV),
+        database_path=tmp_path / "agent.db",
+        min_seconds_between_actions=0,
+        max_pages_per_query=1,
+    )
+    database = Database(settings.database_path)
+    database.init()
+    assert database.discover(
+        job_id="135006927",
+        title="Existing",
+        company="Example",
+        url="https://hh.ru/vacancy/135006927",
+        description_hash="hash",
+        search_query="DevOps",
+        discovered_at=datetime(2026, 7, 29, tzinfo=UTC),
+    )
+    page = SearchPage(
+        [
+            SearchCard("https://hh.ru/vacancy/135006927", "Existing"),
+            SearchCard("https://hh.ru/vacancy/135006928", "New"),
+            SearchCard("https://example.com/ad", "Ad"),
+        ]
+    )
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    client = HHClient(
+        FakeContext(page),
+        settings,
+        database,
+        ApprovalGuard(settings, database),
+        sleep=no_sleep,
+    )
+
+    result = asyncio.run(client.search_vacancies("DevOps", (), ()))
+
+    assert result.found_results == 2
+    assert result.duplicates == 1
+    assert [item.id for item in result.summaries] == ["135006928"]
+
+
+def test_search_returns_only_pending_existing_vacancies_as_repeats(
+    tmp_path: Path,
+) -> None:
+    settings = replace(
+        load_settings(profile_path=write_profile(tmp_path), environ=VALID_ENV),
+        database_path=tmp_path / "agent.db",
+        min_seconds_between_actions=0,
+        max_pages_per_query=1,
+    )
+    database = Database(settings.database_path)
+    database.init()
+    now = datetime(2026, 7, 30, tzinfo=UTC)
+    for job_id in ("135006927", "135006928", "135006929"):
+        assert database.discover(
+            job_id=job_id,
+            title="Existing",
+            company="Example",
+            url=f"https://hh.ru/vacancy/{job_id}",
+            description_hash="hash",
+            search_query="DevOps",
+            discovered_at=now,
+        )
+        assert database.request_approval(
+            job_id=job_id,
+            cover_letter="Letter",
+            llm_decision=True,
+            llm_reason="Relevant",
+            confidence=0.9,
+            now=now,
+        )
+    assert database.skip("135006928", 42, 42)
+    permit = database.approve("135006929", 42, 42, now, 30)
+    assert permit
+    claim = database.claim_application(
+        job_id="135006929",
+        permit=permit,
+        telegram_user_id=42,
+        expected_user_id=42,
+        app_mode="approval",
+        enable_real_apply=True,
+        daily_limit=10,
+        now=now,
+    )
+    assert claim.allowed
+    assert database.complete_application(
+        "135006929", permit, success=True, now=now
+    )
+    page = SearchPage(
+        [
+            SearchCard("https://hh.ru/vacancy/135006927", "Pending"),
+            SearchCard("https://hh.ru/vacancy/135006928", "Skipped"),
+            SearchCard("https://hh.ru/vacancy/135006929", "Applied"),
+            SearchCard("https://hh.ru/vacancy/135006930", "New"),
+        ]
+    )
+
+    async def no_sleep(_seconds: float) -> None:
+        return None
+
+    client = HHClient(
+        FakeContext(page),
+        settings,
+        database,
+        ApprovalGuard(settings, database),
+        sleep=no_sleep,
+    )
+
+    result = asyncio.run(client.search_vacancies("DevOps", (), ()))
+
+    assert [(item.id, item.previously_sent) for item in result.summaries] == [
+        ("135006927", True),
+        ("135006930", False),
+    ]
+    assert result.duplicates == 3
 
 
 def test_read_vacancy_collects_selection_metadata(tmp_path: Path) -> None:

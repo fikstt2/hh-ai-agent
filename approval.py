@@ -12,6 +12,21 @@ from database import ClaimResult, Database
 
 logger = logging.getLogger(__name__)
 
+MANUAL_EMPLOYER_QUESTIONNAIRE = "manual_application_required:employer_questionnaire"
+MANUAL_COVER_LETTER_FIELD = (
+    "manual_application_required:cover_letter_field_unavailable"
+)
+MANUAL_APPLICATION_MESSAGES = {
+    MANUAL_EMPLOYER_QUESTIONNAIRE: (
+        "Отклик не отправлен: HH.ru требует заполнить анкету "
+        "работодателя вручную."
+    ),
+    MANUAL_COVER_LETTER_FIELD: (
+        "Отклик не отправлен: поле сопроводительного письма "
+        "недоступно. Проверьте форму вручную."
+    ),
+}
+
 
 @dataclass(frozen=True)
 class ApplicationPermission:
@@ -84,6 +99,7 @@ class ApprovalService:
             telegram_user_id,
             self.settings.tg_user_id,
             self.now_factory(),
+            self.settings.approval_ttl_minutes,
         )
         if permit is None:
             logger.warning("application_blocked job_id=%s reason=approval_invalid", job_id)
@@ -91,7 +107,13 @@ class ApprovalService:
         logger.info("approval_received job_id=%s", job_id)
         permission = ApplicationPermission(job_id, permit, telegram_user_id)
         sent = await self.sender.submit_application(permission)
-        return ApprovalResult(sent, "Application sent" if sent else "Application failed")
+        if sent:
+            return ApprovalResult(True, "Application sent")
+        vacancy = self.database.get(job_id)
+        reason = MANUAL_APPLICATION_MESSAGES.get(vacancy.error_text if vacancy else "")
+        if reason and vacancy:
+            return ApprovalResult(False, f"{reason}\nОткройте вакансию: {vacancy.url}")
+        return ApprovalResult(False, "Application failed")
 
     def skip(self, job_id: str, telegram_user_id: int) -> ApprovalResult:
         if telegram_user_id != self.settings.tg_user_id:

@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
-from collections.abc import Callable
+import secrets
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
@@ -37,6 +38,7 @@ from llm.mistral_keys import MistralKeyCheckResult, MistralKeyManager, MistralKe
 
 logger = logging.getLogger(__name__)
 PRIVATE_REPLY = "This bot is private."
+EDIT_SESSION_TTL = timedelta(minutes=15)
 MISTRAL_KEY_INPUT_TTL = timedelta(minutes=15)
 FORMAT_LABELS = {
     "REMOTE": "удалённо",
@@ -54,10 +56,21 @@ EMPLOYMENT_LABELS = {
 @dataclass
 class AgentControl:
     paused: bool = False
+    circuit_reason: str = ""
+    consecutive_search_errors: int = 0
+    next_run_at: datetime | None = None
     wake_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     stop_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
 
+@dataclass
+class EditSession:
+    job_id: str
+    mode: str
+    expires_at: datetime
+    message: Any
+    draft_id: str = ""
+    draft_text: str = ""
 
 
 @dataclass
@@ -77,6 +90,8 @@ class TelegramService:
         bot: Any | None = None,
         dispatcher: Dispatcher | None = None,
         now_factory: Callable[[], datetime] | None = None,
+        validate_cover_letter: Callable[[str], str],
+        rewrite_cover_letter: Callable[[str, str, str, str], Awaitable[str]],
     ):
         self.settings = settings
         self.database = database
@@ -86,8 +101,10 @@ class TelegramService:
         self.bot = bot or Bot(token=settings.tg_bot_token)
         self.dispatcher = dispatcher or Dispatcher()
         self.now_factory = now_factory or (lambda: datetime.now().astimezone())
+        self.validate_cover_letter = validate_cover_letter
+        self.rewrite_cover_letter = rewrite_cover_letter
         self._captcha_future: asyncio.Future[str | None] | None = None
-        self._edit_session: Any | None = None
+        self._edit_session: EditSession | None = None
         self._mistral_key_input: MistralKeyInputSession | None = None
         self._register_handlers()
 
@@ -101,10 +118,14 @@ class TelegramService:
             return "Personal HH assistant is ready. Use /status to inspect it."
         if name == "pause":
             self.control.paused = True
+            self.control.next_run_at = None
             logger.info("agent_paused")
             return "Agent paused."
         if name == "resume":
             self.control.paused = False
+            self.control.circuit_reason = ""
+            self.control.consecutive_search_errors = 0
+            self.control.next_run_at = None
             self.control.wake_event.set()
             logger.info("agent_resumed")
             return "Agent resumed."
@@ -130,17 +151,75 @@ class TelegramService:
                 for status, count in self.database.stats().items()
                 if count
             ) or "No vacancies recorded."
+        if name == "diagnostics":
+            return self._diagnostics()
         if name == "cancel":
             if self._captcha_future and not self._captcha_future.done():
                 self._captcha_future.set_result(None)
-            return "Current CAPTCHA request cancelled."
+                return "Current CAPTCHA request cancelled."
+            return "Nothing to cancel."
         return "Unknown command."
 
+    def _diagnostics(self) -> str:
+        run = self.database.latest_search_run()
+        if run is None:
+            return "No search diagnostics recorded."
+        started = datetime.fromisoformat(run.started_at)
+        finished = datetime.fromisoformat(run.finished_at)
+        reasons = ", ".join(
+            f"{reason}={count}"
+            for reason, count in sorted(run.rejection_reasons.items())
+        ) or "нет"
+        errors = ", ".join(
+            f"{reason}={count}"
+            for reason, count in sorted(run.error_reasons.items())
+        ) or "нет"
+        breaker = (
+            f"open ({self.control.circuit_reason})"
+            if self.control.circuit_reason
+            else "closed"
+        )
+        if self.control.paused:
+            next_run = "paused"
+        elif self.control.next_run_at is None:
+            next_run = "после текущего цикла"
+        else:
+            next_run = self.control.next_run_at.astimezone().strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+        return (
+            f"последний цикл: {started.astimezone():%Y-%m-%d %H:%M:%S}\n"
+            f"состояние: {run.state}\n"
+            f"длительность: {int((finished - started).total_seconds())} с\n"
+            f"запросы: {run.query_count}\n"
+            f"найдено: {run.found_results}\n"
+            f"новые: {run.new_vacancies}\n"
+            f"дубли: {run.duplicates}\n"
+            f"отклонено — фильтр: {run.rejected_by_filter}, LLM: {run.rejected_by_llm}\n"
+            f"причины: {reasons}\n"
+            f"карточки: {run.telegram_cards}\n"
+            f"ошибки: {run.error_count} ({errors})\n"
+            f"последняя ошибка: {run.last_safe_error or 'нет'}\n"
+            f"breaker: {breaker}\n"
+            f"last breaker: {run.circuit_reason or 'none'}\n"
+            f"следующий запуск: {next_run}"
+        )
+
     def _register_handlers(self) -> None:
-        for name in ("start", "status", "pause", "resume", "pending", "stats", "mistral_keys", "cancel"):
+        for name in (
+            "start",
+            "status",
+            "pause",
+            "resume",
+            "pending",
+            "stats",
+            "diagnostics",
+            "mistral_keys",
+            "cancel",
+        ):
             self.dispatcher.message.register(self._command_handler, Command(name))
         self.dispatcher.callback_query.register(
-            self._callback_handler, F.data.startswith("apply:") | F.data.startswith("skip:") | F.data.startswith("mk:")
+            self._callback_handler
         )
         self.dispatcher.message.register(self._text_handler)
 
@@ -156,25 +235,205 @@ class TelegramService:
             self._mistral_key_input = None
             await message.answer("Current Mistral key input cancelled.")
             return
+        if (
+            name == "cancel"
+            and not (self._captcha_future and not self._captcha_future.done())
+            and self._edit_session is not None
+        ):
+            await self._cancel_edit_session()
+            await message.answer("Current edit session cancelled.")
+            return
         await message.answer(self.command(name, message.from_user.id))
 
     async def _callback_handler(self, callback: CallbackQuery) -> None:
         if not self.authorized(callback.from_user.id):
             await self._answer_callback(callback, PRIVATE_REPLY, show_alert=True)
             return
-        action, separator, job_id = (callback.data or "").partition(":")
+        parts = (callback.data or "").split(":")
+        action = parts[0]
         if len((callback.data or "").encode()) > 64:
             await self._answer_callback(
                 callback, "Некорректное действие.", show_alert=True
             )
             return
-        if action == "mk":
-            await self._mistral_key_callback(callback, (callback.data or "").split(":"))
+        if parts[0] == "mk":
+            await self._mistral_key_callback(callback, parts)
             return
-        if not separator or action not in {"apply", "skip"} or not job_id:
+        token = ""
+        if action in {"apply", "skip", "edit", "manual", "back"} and len(parts) == 2:
+            job_id = parts[1]
+        elif action in {"rewrite", "save", "cancel"} and len(parts) == 3:
+            token, job_id = parts[1:]
+        else:
+            job_id = ""
+        if not job_id or action not in {
+            "apply",
+            "skip",
+            "edit",
+            "manual",
+            "back",
+            "rewrite",
+            "save",
+            "cancel",
+        }:
             await self._answer_callback(
                 callback, "Некорректное действие.", show_alert=True
             )
+            return
+        if action == "edit":
+            self._mistral_key_input = None
+            vacancy = self._pending_vacancy(job_id)
+            if vacancy is None or callback.message is None:
+                await self._answer_callback(
+                    callback, "Вакансия недоступна.", show_alert=True
+                )
+                return
+            self._edit_session = EditSession(
+                job_id=job_id,
+                mode="menu",
+                expires_at=self.now_factory() + EDIT_SESSION_TTL,
+                message=callback.message,
+            )
+            await callback.message.edit_reply_markup(
+                reply_markup=self._edit_menu_keyboard(job_id)
+            )
+            await self._answer_callback(callback, "Выберите способ изменения.")
+            return
+        if action == "manual":
+            session = self._active_session(job_id)
+            if (
+                session is None
+                or session.mode != "menu"
+                or self._pending_vacancy(job_id) is None
+            ):
+                await self._answer_callback(
+                    callback, "Сессия редактирования недоступна.", show_alert=True
+                )
+                return
+            if self._captcha_future and not self._captcha_future.done():
+                await self._answer_callback(
+                    callback, "Сначала завершите CAPTCHA.", show_alert=True
+                )
+                return
+            session.mode = "manual"
+            session.expires_at = self.now_factory() + EDIT_SESSION_TTL
+            await self._answer_callback(callback, "Отправьте новое письмо одним сообщением.")
+            return
+        if action == "rewrite":
+            if token not in {"shorter", "professional", "simpler", "concrete"}:
+                await self._answer_callback(
+                    callback, "Некорректное действие.", show_alert=True
+                )
+                return
+            session = self._active_session(job_id)
+            vacancy = self._pending_vacancy(job_id)
+            if session is None or session.mode not in {"menu", "draft"} or vacancy is None:
+                await self._answer_callback(
+                    callback, "Сессия редактирования недоступна.", show_alert=True
+                )
+                return
+            session.mode = "rewriting"
+            try:
+                draft = await self.rewrite_cover_letter(
+                    vacancy.cover_letter, vacancy.title, vacancy.company, token
+                )
+            except Exception:
+                if self._edit_session is session:
+                    session.mode = "menu"
+                logger.warning("cover_letter_rewrite_failed job_id=%s", job_id)
+                await self._answer_callback(
+                    callback, "Не удалось подготовить черновик.", show_alert=True
+                )
+                return
+            latest_vacancy = self._pending_vacancy(job_id)
+            if self._active_session(job_id) is not session or latest_vacancy is None:
+                await self._answer_callback(
+                    callback, "Сессия редактирования недоступна.", show_alert=True
+                )
+                return
+            if not draft:
+                session.mode = "menu"
+                await self._answer_callback(
+                    callback, "Не удалось подготовить черновик.", show_alert=True
+                )
+                return
+            session.mode = "draft"
+            session.draft_id = secrets.token_urlsafe(6)
+            session.draft_text = draft
+            try:
+                await self.bot.send_message(
+                    chat_id=self.settings.tg_user_id,
+                    text=f"Черновик сопроводительного письма:\n\n{draft}",
+                    reply_markup=self._draft_keyboard(session.draft_id, job_id),
+                )
+            except TelegramAPIError:
+                await self._cancel_edit_session(session)
+                logger.warning(
+                    "cover_letter_draft_notification_failed job_id=%s", job_id
+                )
+                await self._answer_callback(
+                    callback, "Не удалось показать черновик.", show_alert=True
+                )
+                return
+            await self._answer_callback(callback, "Черновик готов.")
+            return
+        if action in {"save", "cancel"}:
+            stored_session = self._edit_session
+            session = self._active_session(job_id)
+            if (
+                session is None
+                or session.mode != "draft"
+                or session.draft_id != token
+            ):
+                if (
+                    stored_session is not None
+                    and stored_session.job_id == job_id
+                    and self.now_factory() >= stored_session.expires_at
+                ):
+                    await self._cancel_edit_session(stored_session)
+                await self._answer_callback(
+                    callback, "Сессия редактирования недоступна.", show_alert=True
+                )
+                return
+            if action == "cancel":
+                await self._cancel_edit_session(session)
+                await self._answer_callback(callback, "Черновик отменён.")
+                return
+            if not self.database.update_pending_cover_letter(job_id, session.draft_text):
+                self._edit_session = None
+                await self._answer_callback(
+                    callback, "Вакансия уже недоступна.", show_alert=True
+                )
+                return
+            self._edit_session = None
+            vacancy = self.database.get(job_id)
+            if vacancy is not None:
+                await self._edit_card(
+                    session.message,
+                    vacancy,
+                    reply_markup=self._main_keyboard(vacancy),
+                )
+            await self._answer_callback(callback, "Письмо сохранено.")
+            return
+        if action == "back":
+            vacancy = self._pending_vacancy(job_id)
+            session = self._edit_session
+            message = (
+                session.message
+                if session is not None and session.job_id == job_id
+                else callback.message
+            )
+            if vacancy is None or message is None:
+                await self._answer_callback(
+                    callback, "Сессия редактирования недоступна.", show_alert=True
+                )
+                return
+            if session is not None and session.job_id == job_id:
+                self._edit_session = None
+            await self._edit_card(
+                message, vacancy, reply_markup=self._main_keyboard(vacancy)
+            )
+            await self._answer_callback(callback, "Возвращаю карточку.")
             return
         if action == "apply":
             await self._answer_callback(callback, "Отклик обрабатывается.")
@@ -403,6 +662,113 @@ class TelegramService:
             return
         await self._answer_callback(callback, "Готово.")
 
+    def _pending_vacancy(self, job_id: str) -> Vacancy | None:
+        vacancy = self.database.get(job_id)
+        return (
+            vacancy
+            if vacancy is not None and vacancy.status.value == "pending_approval"
+            else None
+        )
+
+    def _active_session(self, job_id: str) -> EditSession | None:
+        session = self._edit_session
+        if session is None or session.job_id != job_id:
+            return None
+        if self.now_factory() >= session.expires_at:
+            self._edit_session = None
+            return None
+        return session
+
+    async def _restore_pending_card(self, message: Any, job_id: str) -> None:
+        vacancy = self._pending_vacancy(job_id)
+        if vacancy is not None:
+            await self._edit_card(
+                message, vacancy, reply_markup=self._main_keyboard(vacancy)
+            )
+
+    async def _cancel_edit_session(self, session: EditSession | None = None) -> None:
+        session = session or self._edit_session
+        if session is None:
+            return
+        if self._edit_session is session:
+            self._edit_session = None
+        await self._restore_pending_card(session.message, session.job_id)
+
+    @staticmethod
+    def _keyboard(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup | None:
+        if any(len(button.callback_data.encode()) > 64 for row in rows for button in row):
+            return None
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    @classmethod
+    def _main_keyboard(cls, vacancy: Vacancy) -> InlineKeyboardMarkup | None:
+        return cls._keyboard(
+            [
+                [
+                    InlineKeyboardButton(
+                        text="✅ Откликнуться",
+                        style="success",
+                        callback_data=f"apply:{vacancy.id}",
+                    ),
+                    InlineKeyboardButton(
+                        text="⏭ Пропустить",
+                        style="danger",
+                        callback_data=f"skip:{vacancy.id}",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="✏️ Изменить письмо", callback_data=f"edit:{vacancy.id}"
+                    )
+                ],
+            ]
+        )
+
+    @classmethod
+    def _edit_menu_keyboard(cls, job_id: str) -> InlineKeyboardMarkup | None:
+        return cls._keyboard(
+            [
+                [
+                    InlineKeyboardButton(
+                        text="✍️ Изменить вручную", callback_data=f"manual:{job_id}"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="✂️ Короче", callback_data=f"rewrite:shorter:{job_id}"
+                    ),
+                    InlineKeyboardButton(
+                        text="💼 Профессиональнее",
+                        callback_data=f"rewrite:professional:{job_id}",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🗣 Проще", callback_data=f"rewrite:simpler:{job_id}"
+                    ),
+                    InlineKeyboardButton(
+                        text="🎯 Конкретнее", callback_data=f"rewrite:concrete:{job_id}"
+                    ),
+                ],
+                [InlineKeyboardButton(text="↩️ Назад", callback_data=f"back:{job_id}")],
+            ]
+        )
+
+    @classmethod
+    def _draft_keyboard(cls, draft_id: str, job_id: str) -> InlineKeyboardMarkup | None:
+        return cls._keyboard(
+            [
+                [
+                    InlineKeyboardButton(
+                        text="✅ Сохранить", callback_data=f"save:{draft_id}:{job_id}"
+                    ),
+                    InlineKeyboardButton(
+                        text="↩️ Отменить", callback_data=f"cancel:{draft_id}:{job_id}"
+                    ),
+                ]
+            ]
+        )
+
     @staticmethod
     async def _answer_callback(
         callback: CallbackQuery, text: str, *, show_alert: bool = False
@@ -426,59 +792,70 @@ class TelegramService:
             await message.answer("CAPTCHA input received.")
             return
         key_session = self._mistral_key_input
-        if key_session is None:
-            return
-        if self.now_factory() >= key_session.expires_at:
+        if key_session is not None:
+            if self.now_factory() >= key_session.expires_at:
+                self._mistral_key_input = None
+                await message.answer("Время ввода ключа истекло.")
+                return
+            raw_key = text.strip()
+            try:
+                await message.delete()
+            except TelegramAPIError:
+                self._mistral_key_input = None
+                await message.answer(
+                    "Не удалось удалить сообщение. Удалите его вручную и повторите добавление."
+                )
+                return
             self._mistral_key_input = None
-            await message.answer("Время ввода ключа истекло.")
+            try:
+                result = await self.mistral_keys.add_key(raw_key)
+            except LLMError as exc:
+                await message.answer(f"Ключ не добавлен: {exc.category}.")
+                return
+            await message.answer(f"Ключ {result.id} ····{result.suffix} добавлен.")
             return
-        raw_key = text.strip()
-        try:
-            await message.delete()
-        except TelegramAPIError:
-            self._mistral_key_input = None
-            await message.answer(
-                "Не удалось удалить сообщение. Удалите его вручную и повторите добавление."
+        session = self._edit_session
+        if session is None or session.mode != "manual":
+            return
+        if self._active_session(session.job_id) is None:
+            await self._restore_pending_card(session.message, session.job_id)
+            await message.answer("Время редактирования истекло.")
+            return
+        letter = self.validate_cover_letter(text)
+        if not letter:
+            await message.answer("Письмо не прошло проверку.")
+            return
+        if not self.database.update_pending_cover_letter(session.job_id, letter):
+            self._edit_session = None
+            await message.answer("Вакансия уже недоступна.")
+            return
+        self._edit_session = None
+        vacancy = self.database.get(session.job_id)
+        if vacancy is not None:
+            await self._edit_card(
+                session.message, vacancy, reply_markup=self._main_keyboard(vacancy)
             )
-            return
-        self._mistral_key_input = None
-        try:
-            result = await self.mistral_keys.add_key(raw_key)
-        except LLMError as exc:
-            await message.answer(f"Ключ не добавлен: {exc.category}.")
-            return
-        await message.answer(f"Ключ {result.id} ····{result.suffix} добавлен.")
+        await message.answer("Письмо сохранено.")
 
-    async def send_preview(self, vacancy: Vacancy, include_actions: bool) -> None:
-        keyboard = None
-        if include_actions:
-            keyboard = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text="✅ Откликнуться",
-                            style="success",
-                            callback_data=f"apply:{vacancy.id}",
-                        ),
-                        InlineKeyboardButton(
-                            text="⏭ Пропустить",
-                            style="danger",
-                            callback_data=f"skip:{vacancy.id}",
-                        ),
-                    ]
-                ]
-            )
+    async def send_preview(
+        self,
+        vacancy: Vacancy,
+        include_actions: bool,
+        previously_sent: bool = False,
+    ) -> None:
+        keyboard = self._main_keyboard(vacancy) if include_actions else None
+        status = "🔁 Уже присылалась" if previously_sent else None
         try:
             await self.bot.send_rich_message(
                 chat_id=self.settings.tg_user_id,
-                rich_message=self._rich_card(vacancy),
+                rich_message=self._rich_card(vacancy, status),
                 reply_markup=keyboard,
             )
         except TelegramBadRequest:
             logger.warning("telegram_rich_message_fallback job_id=%s", vacancy.id)
             await self.bot.send_message(
                 chat_id=self.settings.tg_user_id,
-                text=self._html_card(vacancy),
+                text=self._html_card(vacancy, status),
                 parse_mode="HTML",
                 reply_markup=keyboard,
                 disable_web_page_preview=True,
@@ -620,11 +997,17 @@ class TelegramService:
         )
         return text if not status else f"{text}\n\n<b>{html.escape(status)}</b>"
 
-    async def _edit_card(self, message: Any, vacancy: Vacancy, status: str) -> None:
+    async def _edit_card(
+        self,
+        message: Any,
+        vacancy: Vacancy,
+        status: str | None = None,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
         try:
             await message.edit_text(
                 rich_message=self._rich_card(vacancy, status),
-                reply_markup=None,
+                reply_markup=reply_markup,
             )
             return
         except TelegramBadRequest:
@@ -632,7 +1015,7 @@ class TelegramService:
                 await message.edit_text(
                     text=self._html_card(vacancy, status),
                     parse_mode="HTML",
-                    reply_markup=None,
+                    reply_markup=reply_markup,
                     disable_web_page_preview=True,
                 )
                 return
@@ -641,12 +1024,13 @@ class TelegramService:
         except TelegramAPIError:
             pass
         logger.warning("telegram_card_update_failed job_id=%s", vacancy.id)
-        try:
-            await self.notify(status)
-        except TelegramAPIError:
-            logger.warning(
-                "telegram_status_notification_failed job_id=%s", vacancy.id
-            )
+        if status:
+            try:
+                await self.notify(status)
+            except TelegramAPIError:
+                logger.warning(
+                    "telegram_status_notification_failed job_id=%s", vacancy.id
+                )
 
     async def notify(self, text: str) -> None:
         await self.bot.send_message(chat_id=self.settings.tg_user_id, text=text)
@@ -655,14 +1039,17 @@ class TelegramService:
         self, screenshot: Path, title: str, timeout_seconds: int
     ) -> str | None:
         self._mistral_key_input = None
+        edit_session = self._edit_session
+        if edit_session is not None and edit_session.mode == "manual":
+            await self._cancel_edit_session(edit_session)
         loop = asyncio.get_running_loop()
         self._captcha_future = loop.create_future()
-        await self.bot.send_photo(
-            chat_id=self.settings.tg_user_id,
-            photo=FSInputFile(screenshot),
-            caption=f"CAPTCHA detected for: {title}\nReply with the text or use /cancel.",
-        )
         try:
+            await self.bot.send_photo(
+                chat_id=self.settings.tg_user_id,
+                photo=FSInputFile(screenshot),
+                caption=f"CAPTCHA detected for: {title}\nReply with the text or use /cancel.",
+            )
             return await asyncio.wait_for(self._captcha_future, timeout_seconds)
         except TimeoutError:
             return None

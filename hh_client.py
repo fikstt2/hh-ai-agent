@@ -14,9 +14,14 @@ from typing import Any
 from urllib.parse import urlencode, urljoin, urlparse
 from uuid import uuid4
 
-from approval import ApplicationPermission, ApprovalGuard
+from approval import (
+    MANUAL_COVER_LETTER_FIELD,
+    MANUAL_EMPLOYER_QUESTIONNAIRE,
+    ApplicationPermission,
+    ApprovalGuard,
+)
 from config import Settings
-from database import Database
+from database import Database, VacancyStatus
 
 
 logger = logging.getLogger(__name__)
@@ -37,6 +42,15 @@ class VacancySummary:
     title: str
     url: str
     search_query: str
+    previously_sent: bool = False
+
+
+@dataclass(frozen=True)
+class VacancySearchResult:
+    summaries: list[VacancySummary]
+    found_results: int
+    duplicates: int
+    error_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -206,8 +220,11 @@ class HHClient:
         query: str,
         areas: tuple[str, ...],
         experience_filters: tuple[str, ...],
-    ) -> list[VacancySummary]:
+    ) -> VacancySearchResult:
         results: list[VacancySummary] = []
+        found_results = 0
+        duplicates = 0
+        seen_ids: set[str] = set()
         page = None
         try:
             page = await self.context.new_page()
@@ -240,15 +257,38 @@ class HHClient:
                     if not href:
                         continue
                     job_id = _vacancy_id(href)
-                    if job_id and self.database.get(job_id) is None:
+                    if not job_id:
+                        continue
+                    found_results += 1
+                    if job_id in seen_ids:
+                        duplicates += 1
+                        continue
+                    seen_ids.add(job_id)
+                    existing = self.database.get(job_id)
+                    if existing is not None:
+                        duplicates += 1
+                        if (
+                            existing.status is VacancyStatus.PENDING_APPROVAL
+                            and len(results) < self.settings.max_vacancies_per_query
+                        ):
+                            results.append(
+                                VacancySummary(job_id, title, href, query, True)
+                            )
+                        continue
+                    if len(results) < self.settings.max_vacancies_per_query:
                         results.append(VacancySummary(job_id, title, href, query))
-                    if len(results) >= self.settings.max_vacancies_per_query:
-                        return results
+                if len(results) >= self.settings.max_vacancies_per_query:
+                    break
                 await self._delay()
-            return results
+            return VacancySearchResult(results, found_results, duplicates)
         except Exception as exc:
             logger.error("vacancy_search_failed query=%r error=%s", query, exc)
-            return results
+            return VacancySearchResult(
+                results,
+                found_results,
+                duplicates,
+                f"search_error:{type(exc).__name__}",
+            )
         finally:
             if page is not None:
                 try:
@@ -455,7 +495,7 @@ class HHClient:
                 await option.click()
 
             if await page.locator('textarea[name^="task_"]').count() > 0:
-                raise RuntimeError("employer questionnaire requires a manual application")
+                raise RuntimeError(MANUAL_EMPLOYER_QUESTIONNAIRE)
 
             letter_toggle = (
                 page.locator('[data-qa*="letter-toggle"]')
@@ -466,7 +506,10 @@ class HHClient:
             if await letter_toggle.is_visible():
                 await letter_toggle.click()
             textarea = page.locator('textarea:not([name^="task_"])').first
-            await textarea.wait_for(state="visible", timeout=3_000)
+            try:
+                await textarea.wait_for(state="visible", timeout=3_000)
+            except Exception as exc:
+                raise RuntimeError(MANUAL_COVER_LETTER_FIELD) from exc
             await textarea.fill(vacancy.cover_letter)
             await self._delay()
 
