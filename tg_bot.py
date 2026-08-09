@@ -5,7 +5,7 @@ import html
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -31,11 +31,13 @@ from approval import ApprovalService
 from config import Settings
 from database import Database, Vacancy
 from fit_summary import FIT_SUMMARY_FALLBACK
-from llm.mistral_keys import MistralKeyManager
+from llm.errors import LLMError
+from llm.mistral_keys import MistralKeyCheckResult, MistralKeyManager, MistralKeyView
 
 
 logger = logging.getLogger(__name__)
 PRIVATE_REPLY = "This bot is private."
+MISTRAL_KEY_INPUT_TTL = timedelta(minutes=15)
 FORMAT_LABELS = {
     "REMOTE": "удалённо",
     "HYBRID": "гибрид",
@@ -54,6 +56,13 @@ class AgentControl:
     paused: bool = False
     wake_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     stop_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+
+
+
+
+@dataclass
+class MistralKeyInputSession:
+    expires_at: datetime
 
 
 class TelegramService:
@@ -78,6 +87,8 @@ class TelegramService:
         self.dispatcher = dispatcher or Dispatcher()
         self.now_factory = now_factory or (lambda: datetime.now().astimezone())
         self._captcha_future: asyncio.Future[str | None] | None = None
+        self._edit_session: Any | None = None
+        self._mistral_key_input: MistralKeyInputSession | None = None
         self._register_handlers()
 
     def authorized(self, user_id: int) -> bool:
@@ -126,15 +137,25 @@ class TelegramService:
         return "Unknown command."
 
     def _register_handlers(self) -> None:
-        for name in ("start", "status", "pause", "resume", "pending", "stats", "cancel"):
+        for name in ("start", "status", "pause", "resume", "pending", "stats", "mistral_keys", "cancel"):
             self.dispatcher.message.register(self._command_handler, Command(name))
         self.dispatcher.callback_query.register(
-            self._callback_handler, F.data.startswith("apply:") | F.data.startswith("skip:")
+            self._callback_handler, F.data.startswith("apply:") | F.data.startswith("skip:") | F.data.startswith("mk:")
         )
         self.dispatcher.message.register(self._text_handler)
 
     async def _command_handler(self, message: Message) -> None:
         name = (message.text or "").split()[0].lstrip("/").split("@")[0]
+        if not self.authorized(message.from_user.id):
+            await message.answer(PRIVATE_REPLY)
+            return
+        if name == "mistral_keys":
+            await self._send_mistral_key_menu(message)
+            return
+        if name == "cancel" and self._mistral_key_input is not None:
+            self._mistral_key_input = None
+            await message.answer("Current Mistral key input cancelled.")
+            return
         await message.answer(self.command(name, message.from_user.id))
 
     async def _callback_handler(self, callback: CallbackQuery) -> None:
@@ -142,6 +163,14 @@ class TelegramService:
             await self._answer_callback(callback, PRIVATE_REPLY, show_alert=True)
             return
         action, separator, job_id = (callback.data or "").partition(":")
+        if len((callback.data or "").encode()) > 64:
+            await self._answer_callback(
+                callback, "Некорректное действие.", show_alert=True
+            )
+            return
+        if action == "mk":
+            await self._mistral_key_callback(callback, (callback.data or "").split(":"))
+            return
         if not separator or action not in {"apply", "skip"} or not job_id:
             await self._answer_callback(
                 callback, "Некорректное действие.", show_alert=True
@@ -176,6 +205,204 @@ class TelegramService:
                 "⏭ Пропущено" if action == "skip" else "✅ Отклик отправлен",
             )
 
+    async def _send_mistral_key_menu(self, message: Any) -> None:
+        if self.mistral_keys is None:
+            await message.answer("Управление ключами Mistral недоступно.")
+            return
+        try:
+            keys = self.mistral_keys.list_keys()
+        except LLMError as exc:
+            await message.answer(f"Ключи Mistral недоступны: {exc.category}.")
+            return
+        text, keyboard = self._mistral_key_menu(keys)
+        await message.answer(text, reply_markup=keyboard)
+
+    @classmethod
+    def _mistral_key_menu(
+        cls, keys: tuple[MistralKeyView, ...]
+    ) -> tuple[str, InlineKeyboardMarkup | None]:
+        lines = ["Ключи Mistral:"]
+        rows: list[list[InlineKeyboardButton]] = []
+        for key in keys:
+            marker = (
+                "✅ текущий"
+                if key.is_current
+                else {
+                    "ready": "✅ рабочий",
+                    "cooldown": f"⏸ до {key.cooldown_until.astimezone():%H:%M}",
+                    "disabled": "❌ отключён",
+                }[key.status]
+            )
+            lines.append(f"{key.id}. {marker} ····{key.suffix}")
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"Проверить {key.id}",
+                        callback_data=f"mk:check:{key.id}",
+                    ),
+                    InlineKeyboardButton(
+                        text=f"Удалить {key.id}",
+                        callback_data=f"mk:delete:{key.id}",
+                    ),
+                ]
+            )
+        if not keys:
+            lines.append("Ключей нет.")
+        rows.append(
+            [
+                InlineKeyboardButton(text="➕ Добавить", callback_data="mk:add"),
+                InlineKeyboardButton(text="Проверить все", callback_data="mk:check"),
+            ]
+        )
+        rows.append(
+            [InlineKeyboardButton(text="Обновить", callback_data="mk:list")]
+        )
+        return "\n".join(lines), cls._mistral_keyboard(rows)
+
+    async def _mistral_key_callback(
+        self, callback: CallbackQuery, parts: list[str]
+    ) -> None:
+        if self.mistral_keys is None:
+            await self._answer_callback(
+                callback, "Управление ключами Mistral недоступно.", show_alert=True
+            )
+            return
+        if parts == ["mk", "add"]:
+            if self._captcha_future and not self._captcha_future.done():
+                await self._answer_callback(
+                    callback, "Сначала завершите CAPTCHA.", show_alert=True
+                )
+                return
+            if self._edit_session is not None:
+                await self._answer_callback(
+                    callback,
+                    "Сначала завершите редактирование письма.",
+                    show_alert=True,
+                )
+                return
+            self._mistral_key_input = MistralKeyInputSession(
+                self.now_factory() + MISTRAL_KEY_INPUT_TTL
+            )
+            await self._answer_callback(
+                callback, "Отправьте ключ одним сообщением."
+            )
+            return
+        if parts == ["mk", "list"]:
+            try:
+                text, keyboard = self._mistral_key_menu(self.mistral_keys.list_keys())
+            except LLMError as exc:
+                await self._answer_callback(
+                    callback, f"Ключи Mistral недоступны: {exc.category}.", show_alert=True
+                )
+                return
+            await self._edit_mistral_message(callback, text, reply_markup=keyboard)
+            return
+        if parts == ["mk", "check"]:
+            try:
+                results = await self.mistral_keys.check_all()
+            except LLMError as exc:
+                await self._answer_callback(
+                    callback, f"Проверка не выполнена: {exc.category}.", show_alert=True
+                )
+                return
+            text = "\n".join(self._mistral_check_text(result) for result in results)
+            await self._edit_mistral_message(
+                callback, text or "Ключей для проверки нет."
+            )
+            return
+        if len(parts) != 3 or not parts[2].isdecimal():
+            await self._answer_callback(
+                callback, "Некорректное действие.", show_alert=True
+            )
+            return
+        action, key_id = parts[1], int(parts[2])
+        if action == "delete":
+            keyboard = self._mistral_keyboard(
+                [
+                    [
+                        InlineKeyboardButton(
+                            text="Удалить", callback_data=f"mk:confirm:{key_id}"
+                        ),
+                        InlineKeyboardButton(text="Отмена", callback_data="mk:list"),
+                    ]
+                ]
+            )
+            await self._edit_mistral_message(
+                callback, f"Удалить ключ {key_id}?", reply_markup=keyboard
+            )
+            return
+        if action == "check":
+            try:
+                result = await self.mistral_keys.check_key(key_id)
+            except LLMError as exc:
+                await self._answer_callback(
+                    callback, f"Проверка не выполнена: {exc.category}.", show_alert=True
+                )
+                return
+            if result is None:
+                await self._answer_callback(
+                    callback, "Ключ не найден.", show_alert=True
+                )
+                return
+            await self._edit_mistral_message(callback, self._mistral_check_text(result))
+            return
+        if action == "confirm":
+            try:
+                deleted = await self.mistral_keys.delete_key(key_id)
+            except LLMError as exc:
+                await self._answer_callback(
+                    callback, f"Ключ не удалён: {exc.category}.", show_alert=True
+                )
+                return
+            if not deleted:
+                await self._answer_callback(
+                    callback, "Ключ не найден.", show_alert=True
+                )
+                return
+            await self._edit_mistral_message(callback, f"Ключ {key_id} удалён.")
+            return
+        await self._answer_callback(
+            callback, "Некорректное действие.", show_alert=True
+        )
+
+    @staticmethod
+    def _mistral_check_text(result: MistralKeyCheckResult) -> str:
+        outcome = "работает" if result.success else result.error_type
+        return f"Ключ {result.key.id} ····{result.key.suffix}: {outcome}."
+
+    @staticmethod
+    def _mistral_keyboard(
+        rows: list[list[InlineKeyboardButton]],
+    ) -> InlineKeyboardMarkup | None:
+        if any(
+            len(button.callback_data.encode()) > 64
+            for row in rows
+            for button in row
+        ):
+            return None
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    async def _edit_mistral_message(
+        self,
+        callback: CallbackQuery,
+        text: str,
+        *,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        if callback.message is None:
+            await self._answer_callback(
+                callback, "Меню недоступно.", show_alert=True
+            )
+            return
+        try:
+            await callback.message.edit_text(text=text, reply_markup=reply_markup)
+        except TelegramAPIError:
+            await self._answer_callback(
+                callback, "Действие выполнено, но меню не обновлено.", show_alert=True
+            )
+            return
+        await self._answer_callback(callback, "Готово.")
+
     @staticmethod
     async def _answer_callback(
         callback: CallbackQuery, text: str, *, show_alert: bool = False
@@ -189,9 +416,38 @@ class TelegramService:
         if not self.authorized(message.from_user.id):
             await message.answer(PRIVATE_REPLY)
             return
-        if self._captcha_future and not self._captcha_future.done() and message.text:
-            self._captcha_future.set_result(message.text.strip())
+        text = message.text
+        if text is None or (
+            text.startswith("/") and self._mistral_key_input is None
+        ):
+            return
+        if self._captcha_future and not self._captcha_future.done():
+            self._captcha_future.set_result(text.strip())
             await message.answer("CAPTCHA input received.")
+            return
+        key_session = self._mistral_key_input
+        if key_session is None:
+            return
+        if self.now_factory() >= key_session.expires_at:
+            self._mistral_key_input = None
+            await message.answer("Время ввода ключа истекло.")
+            return
+        raw_key = text.strip()
+        try:
+            await message.delete()
+        except TelegramAPIError:
+            self._mistral_key_input = None
+            await message.answer(
+                "Не удалось удалить сообщение. Удалите его вручную и повторите добавление."
+            )
+            return
+        self._mistral_key_input = None
+        try:
+            result = await self.mistral_keys.add_key(raw_key)
+        except LLMError as exc:
+            await message.answer(f"Ключ не добавлен: {exc.category}.")
+            return
+        await message.answer(f"Ключ {result.id} ····{result.suffix} добавлен.")
 
     async def send_preview(self, vacancy: Vacancy, include_actions: bool) -> None:
         keyboard = None
@@ -398,6 +654,7 @@ class TelegramService:
     async def request_captcha(
         self, screenshot: Path, title: str, timeout_seconds: int
     ) -> str | None:
+        self._mistral_key_input = None
         loop = asyncio.get_running_loop()
         self._captcha_future = loop.create_future()
         await self.bot.send_photo(
