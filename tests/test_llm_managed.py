@@ -106,6 +106,30 @@ def test_rate_limit_without_hint_waits_before_retry(tmp_path: Path) -> None:
     assert sleeps == [15.0]
 
 
+def test_rate_limit_never_retries_more_than_once(tmp_path: Path) -> None:
+    provider, adapter, _ = managed(
+        tmp_path,
+        [LLMRateLimitError(), LLMRateLimitError(), response("must not run")],
+        max_retries=5,
+    )
+
+    with pytest.raises(LLMRateLimitError):
+        asyncio.run(provider.generate_text(request()))
+
+    assert len(adapter.requests) == 2
+
+
+def test_zero_retries_disables_rate_limit_retry(tmp_path: Path) -> None:
+    provider, adapter, _ = managed(
+        tmp_path, [LLMRateLimitError(), response("must not run")], max_retries=0
+    )
+
+    with pytest.raises(LLMRateLimitError):
+        asyncio.run(provider.generate_text(request()))
+
+    assert len(adapter.requests) == 1
+
+
 def test_authentication_error_is_not_retried(tmp_path: Path) -> None:
     provider, adapter, database = managed(
         tmp_path, [LLMAuthenticationError(), response()]

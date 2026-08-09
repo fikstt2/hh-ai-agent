@@ -128,9 +128,14 @@ class ManagedLLMProvider:
                     request.operation,
                     exc.category,
                 )
+                retry_limit = (
+                    min(self.max_retries, 1)
+                    if isinstance(exc, LLMRateLimitError)
+                    else self.max_retries
+                )
                 if (
                     not exc.retryable
-                    or attempt >= self.max_retries
+                    or attempt >= retry_limit
                     or invalid_responses > 1
                 ):
                     raise
