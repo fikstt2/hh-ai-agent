@@ -4,8 +4,10 @@
 
 Проект ищет вакансии на HH.ru, фильтрует их, просит выбранный LLM provider
 оценить соответствие профилю, генерирует сопроводительное письмо и отправляет
-превью в Telegram. Поддерживаются локальная Ollama, официальный Mistral API и
-ограниченный OpenAI-compatible `/chat/completions` endpoint.
+превью в Telegram. Поддерживаются официальный Mistral API и удалённые
+OpenAI-compatible `/chat/completions` endpoints. В режиме Mistral сессионный
+router может после подтверждения в Telegram использовать настроенные удалённые
+fallback-провайдеры; прямой custom API работает отдельным режимом.
 
 По умолчанию используется `APP_MODE=dry_run`: финальная кнопка отклика
 технически недоступна. Реальный отклик возможен только при одновременном
@@ -29,7 +31,7 @@
 | `config.py` | Проверка `.env` и локального `profile.yaml` |
 | `browser_backend.py` | Экспериментальный CloakBrowser или резервный Playwright |
 | `hh_client.py` | Поиск, чтение страниц, сообщения HH и физическая отправка |
-| `llm/` | Единый контракт, Ollama/Mistral/OpenAI-compatible adapters, retry и usage |
+| `llm/` | Единый контракт, Mistral/session router, remote OpenAI-compatible adapters, retry и usage |
 | `ai_analyzer.py` | Provider-neutral prompts, Pydantic-анализ и проверка письма |
 | `database.py` | SQLite-статусы, `search_runs`, TTL, лимиты и атомарные переходы |
 | `approval.py` | Единственный разрешённый инициатор реального отклика |
@@ -50,11 +52,13 @@ Browser adapter не знает о подтверждениях. `CloakBrowserBa
 persistent profile; `PlaywrightBrowserBackend` оставлен как явно выбираемый
 резерв. Автоматического переключения между ними нет.
 
-`VacancyAnalyzer` не знает URL или ключей provider-а. Единственная фабрика в
-`llm/factory.py` создаёт ровно один adapter. Общий managed-слой выполняет
-ограниченные retry, локальную Pydantic-проверку, SQLite-квоту и сохраняет только
-metadata usage. Автоматического LLM fallback нет: ошибка одного provider-а не
-передаёт профиль другому сервису.
+`VacancyAnalyzer` не знает URL или ключей provider-а. Фабрика в `llm/factory.py`
+для `LLM_PROVIDER=mistral` создаёт `SessionLLMRouter` поверх Mistral и
+настроенных удалённых fallback-adapters Groq, OpenRouter и OpenCode Zen; для
+`LLM_PROVIDER=openai_compatible` создаётся один прямой adapter. Общий managed-слой
+выполняет ограниченные retry, локальную Pydantic-проверку, SQLite-квоту и
+сохраняет только metadata usage. Переключение fallback выполняется только после
+подтверждения в Telegram и действует до завершения процесса.
 
 Один ответ модели содержит решение фильтра и необязательные информационные
 тезисы. Решение проверяется отдельно. Тезисы нормализуются локально, хранятся в
@@ -584,8 +588,8 @@ mv .browser-profile .browser-profile.backup
   и состояние аккаунта несёт пользователь.
 - CloakBrowser — экспериментальный backend, уменьшающий некоторые сигналы
   автоматизации. Он не гарантирует отсутствие обнаружения или CAPTCHA.
-- Проект не использует proxy, GeoIP, ротацию IP, внешние CAPTCHA-сервисы или
-  автоматический fallback.
+- Проект не использует proxy, GeoIP, ротацию IP или внешние CAPTCHA-сервисы и не
+  автоматизирует обход этих ограничений.
 - Селекторы и сценарий формы HH.ru могут измениться. Реальный отклик в тестах не
   выполняется, поэтому live selector success не подтверждён.
 - Незавершённая сессия редактирования не переживает перезапуск; откройте меню

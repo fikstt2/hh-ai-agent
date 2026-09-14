@@ -125,8 +125,9 @@ OPENCODE_API_KEY=
 OPENCODE_MODEL=mimo-v2.5-free
 ```
 
-- [ ] Провайдеры без ключа пропускаются. Перед каждым переходом после ошибки
-  Mistral бот просит подтверждение в Telegram.
+- [ ] Провайдеры без ключа пропускаются. Перед каждым переходом в fallback-цепочке
+  бот просит подтверждение в Telegram, включая переход после сбоя уже выбранного
+  резервного провайдера.
 - [ ] Отказ, ошибка подтверждения или исчерпание цепочки оставляют поиск на
   паузе. Принятый резервный provider действует только до завершения процесса;
   после перезапуска снова используется проверка Mistral.
@@ -173,9 +174,11 @@ cp profile.example.yaml profile.yaml
 
   - `TG_BOT_TOKEN`;
   - `TG_USER_ID`;
-  - `LLM_PROVIDER`;
-  - `LLM_MODEL`;
-  - URL/key только выбранного provider-а;
+  - `LLM_PROVIDER` и `LLM_MODEL` основного режима;
+  - `MISTRAL_*` для режима `mistral` либо `OPENAI_COMPATIBLE_*` для прямого
+    custom API;
+  - при необходимости один или несколько наборов `GROQ_*`, `OPENROUTER_*` и
+    `OPENCODE_*` для fallback-провайдеров;
   - `LLM_MAX_REQUESTS_PER_DAY`;
   - `CIRCUIT_BREAKER_MIN_SAMPLE=5`;
   - `CIRCUIT_BREAKER_UNKNOWN_RATIO=0.8`;
