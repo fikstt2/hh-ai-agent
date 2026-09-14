@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from llm.errors import (
     LLMDailyLimitError,
     LLMInvalidResponseError,
+    LLMConfigurationError,
     LLMModelUnavailableError,
     LLMNoAvailableKeysError,
     LLMRateLimitError,
@@ -130,6 +131,88 @@ def test_daily_limit_never_requests_fallback_confirmation() -> None:
         asyncio.run(router.generate_text(request()))
 
     assert telegram.values == []
+
+
+@pytest.mark.parametrize("health_error", [LLMDailyLimitError(), LLMConfigurationError()])
+def test_non_switchable_healthcheck_error_does_not_request_next_provider(
+    health_error,
+) -> None:
+    mistral = FakeLLM("mistral", outcomes=(LLMNoAvailableKeysError(),))
+    groq = FakeLLM("groq", outcomes=(health_error,))
+    openrouter = FakeLLM("openrouter")
+    router = SessionLLMRouter(
+        mistral,
+        "mistral-large-latest",
+        (
+            ("groq", "openai/gpt-oss-120b", groq),
+            ("openrouter", "openrouter/free", openrouter),
+        ),
+    )
+    telegram = AsyncRecorder(decisions=(True, True))
+    router.set_telegram_handlers(telegram.notify, telegram.confirm)
+
+    with pytest.raises(type(health_error)):
+        asyncio.run(router.generate_text(request()))
+
+    assert len(groq.requests) == 1
+    assert openrouter.requests == []
+    assert telegram.values == [("mistral", "groq", "no_available_keys")]
+
+
+def test_failed_healthcheck_decline_keeps_previous_provider_active() -> None:
+    mistral_error = LLMTimeoutError()
+    mistral = FakeLLM("mistral", outcomes=(mistral_error,))
+    groq = FakeLLM("groq", outcomes=(LLMRateLimitError(),))
+    openrouter = FakeLLM("openrouter")
+    router = SessionLLMRouter(
+        mistral,
+        "mistral-large-latest",
+        (
+            ("groq", "openai/gpt-oss-120b", groq),
+            ("openrouter", "openrouter/free", openrouter),
+        ),
+    )
+    telegram = AsyncRecorder(decisions=(True, False))
+    router.set_telegram_handlers(telegram.notify, telegram.confirm)
+
+    with pytest.raises(LLMTimeoutError) as raised:
+        asyncio.run(router.generate_text(request()))
+
+    assert raised.value is mistral_error
+    assert router.name == "mistral"
+    assert openrouter.requests == []
+    assert telegram.values == [
+        ("mistral", "groq", "timeout"),
+        ("groq", "openrouter", "rate_limit"),
+    ]
+
+
+def test_repeated_start_clears_unavailable_fallbacks() -> None:
+    mistral = FakeLLM(
+        "mistral",
+        checks=(CheckResult(False, "permission"),),
+    )
+    groq = FakeLLM(
+        "groq",
+        outcomes=(
+            response("groq", "openai/gpt-oss-120b"),
+            response("groq", "openai/gpt-oss-120b"),
+        ),
+    )
+    router = SessionLLMRouter(
+        mistral,
+        "mistral-large-latest",
+        (("groq", "openai/gpt-oss-120b", groq),),
+    )
+    telegram = AsyncRecorder(decisions=(True, True))
+    router.set_telegram_handlers(telegram.notify, telegram.confirm)
+
+    assert asyncio.run(router.start_session()) is True
+    mistral.checks = (CheckResult(True),)
+    assert asyncio.run(router.start_session()) is True
+    mistral.checks = (CheckResult(False, "permission"),)
+    assert asyncio.run(router.start_session()) is True
+    assert router.name == "groq"
 
 
 def test_failed_healthcheck_requires_confirmation_for_the_next_provider() -> None:

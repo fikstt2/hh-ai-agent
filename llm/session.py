@@ -9,8 +9,6 @@ from pydantic import BaseModel
 from llm.base import LLMProvider
 from llm.errors import (
     LLMAuthenticationError,
-    LLMError,
-    LLMDailyLimitError,
     LLMInvalidResponseError,
     LLMModelUnavailableError,
     LLMNoAvailableKeysError,
@@ -65,6 +63,7 @@ class SessionLLMRouter:
 
     async def start_session(self) -> bool:
         self._active_index = 0
+        self._unavailable.clear()
         checks = await self.mistral_keys.check_all()
         if any(result.success for result in checks):
             if self._notify is not None:
@@ -105,6 +104,11 @@ class SessionLLMRouter:
     async def _activate_next(self, current_provider: str, error_type: str) -> bool:
         current_index = self._active_index
         self._unavailable.add(current_index)
+        return await self._offer_next(current_index, current_provider, error_type)
+
+    async def _offer_next(
+        self, current_index: int, current_provider: str, error_type: str
+    ) -> bool:
         next_index = current_index + 1
         while next_index < len(self._providers) and next_index in self._unavailable:
             next_index += 1
@@ -116,10 +120,9 @@ class SessionLLMRouter:
             return False
         try:
             await provider.generate_text(self._healthcheck_request(next_model))
-        except LLMError as error:
-            self._active_index = next_index
+        except SwitchableError as error:
             self._unavailable.add(next_index)
-            return await self._activate_next(next_name, error.category)
+            return await self._offer_next(next_index, next_name, error.category)
         self._active_index = next_index
         return True
 
