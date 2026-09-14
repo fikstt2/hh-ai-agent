@@ -8,11 +8,13 @@ from cryptography.fernet import Fernet
 
 from config import load_settings
 from database import Database
-from llm.errors import LLMConfigurationError
+from llm.errors import LLMConfigurationError, LLMNoAvailableKeysError
 from llm.factory import create_llm_provider
 from llm.mistral_keys import MistralKeyCipher, MistralKeyManager
 from llm.providers.ollama import OllamaProvider
 from llm.providers.openai_compatible import OpenAICompatibleProvider
+from llm.session import SessionLLMRouter
+from llm.types import LLMRequest
 import main as main_module
 from tests.test_config import VALID_ENV, write_profile
 
@@ -52,7 +54,7 @@ def test_factory_builds_exactly_one_selected_adapter(
     assert not hasattr(provider, "fallbacks")
 
 
-def test_factory_builds_mistral_key_manager(tmp_path: Path) -> None:
+def test_factory_builds_mistral_session_router(tmp_path: Path) -> None:
     settings = configured(
         tmp_path,
         LLM_PROVIDER="mistral",
@@ -64,8 +66,41 @@ def test_factory_builds_mistral_key_manager(tmp_path: Path) -> None:
 
     provider = create_llm_provider(settings, database)
 
-    assert isinstance(provider, MistralKeyManager)
-    assert provider.list_keys() == ()
+    assert isinstance(provider, SessionLLMRouter)
+    assert isinstance(provider.mistral_keys, MistralKeyManager)
+    assert provider.mistral_keys.list_keys() == ()
+
+
+def test_factory_skips_unconfigured_fallbacks_before_healthcheck(
+    tmp_path: Path,
+) -> None:
+    settings = configured(
+        tmp_path,
+        OPENROUTER_API_KEY="openrouter-key",
+        OPENROUTER_MODEL="openrouter/free",
+    )
+    database = Database(tmp_path / "agent.db")
+    database.init()
+
+    provider = create_llm_provider(settings, database)
+    confirmations = []
+
+    async def notify(_text):
+        return None
+
+    async def decline(current, target, error_type):
+        confirmations.append((current, target, error_type))
+        return False
+
+    provider.set_telegram_handlers(notify, decline)
+
+    request = LLMRequest(
+        "Return only OK.", "Reply OK.", settings.llm.model, 0, 8, 30, "healthcheck"
+    )
+    assert isinstance(provider, SessionLLMRouter)
+    with pytest.raises(LLMNoAvailableKeysError):
+        asyncio.run(provider.generate_text(request))
+    assert confirmations == [("mistral", "openrouter", "no_available_keys")]
 
 
 def test_factory_rejects_wrong_master_for_existing_keys(tmp_path: Path) -> None:
