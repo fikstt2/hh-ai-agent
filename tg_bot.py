@@ -51,6 +51,12 @@ EMPLOYMENT_LABELS = {
     "FULL": "полная",
     "unknown": "не указана",
 }
+PROVIDER_LABELS = {
+    "mistral": "Mistral",
+    "groq": "Groq",
+    "openrouter": "OpenRouter",
+    "opencode": "OpenCode Zen",
+}
 
 
 @dataclass
@@ -76,6 +82,13 @@ class EditSession:
 @dataclass
 class MistralKeyInputSession:
     expires_at: datetime
+
+
+@dataclass
+class ProviderSwitchSession:
+    token: str
+    provider_name: str
+    future: asyncio.Future[bool]
 
 
 class TelegramService:
@@ -106,6 +119,7 @@ class TelegramService:
         self._captcha_future: asyncio.Future[str | None] | None = None
         self._edit_session: EditSession | None = None
         self._mistral_key_input: MistralKeyInputSession | None = None
+        self._provider_switch: ProviderSwitchSession | None = None
         self._register_handlers()
 
     def authorized(self, user_id: int) -> bool:
@@ -245,6 +259,48 @@ class TelegramService:
             return
         await message.answer(self.command(name, message.from_user.id))
 
+    async def request_provider_switch(
+        self,
+        current_provider: str,
+        next_provider: str,
+        error_type: str,
+    ) -> bool:
+        if self._provider_switch is not None:
+            return False
+        token = secrets.token_urlsafe(6)
+        self.control.paused = True
+        session = ProviderSwitchSession(
+            token=token,
+            provider_name=next_provider,
+            future=asyncio.get_running_loop().create_future(),
+        )
+        self._provider_switch = session
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="Да", callback_data=f"llm:{token}:{next_provider}:yes"
+                    ),
+                    InlineKeyboardButton(
+                        text="Нет", callback_data=f"llm:{token}:{next_provider}:no"
+                    ),
+                ]
+            ]
+        )
+        try:
+            await self.bot.send_message(
+                chat_id=self.settings.tg_user_id,
+                text=(
+                    f"⚠️ {PROVIDER_LABELS[current_provider]} недоступен: "
+                    f"{error_type}. Перейти на {PROVIDER_LABELS[next_provider]}?"
+                ),
+                reply_markup=keyboard,
+            )
+            return await session.future
+        finally:
+            if self._provider_switch is session:
+                self._provider_switch = None
+
     async def _callback_handler(self, callback: CallbackQuery) -> None:
         if not self.authorized(callback.from_user.id):
             await self._answer_callback(callback, PRIVATE_REPLY, show_alert=True)
@@ -258,6 +314,9 @@ class TelegramService:
             return
         if parts[0] == "mk":
             await self._mistral_key_callback(callback, parts)
+            return
+        if parts[0] == "llm":
+            await self._provider_switch_callback(callback, parts)
             return
         token = ""
         if action in {"apply", "skip", "edit", "manual", "back"} and len(parts) == 2:
@@ -661,6 +720,32 @@ class TelegramService:
             )
             return
         await self._answer_callback(callback, "Готово.")
+
+    async def _provider_switch_callback(
+        self, callback: CallbackQuery, parts: list[str]
+    ) -> None:
+        session = self._provider_switch
+        if (
+            session is None
+            or len(parts) != 4
+            or parts[1] != session.token
+            or parts[2] != session.provider_name
+            or parts[3] not in {"yes", "no"}
+            or session.future.done()
+        ):
+            await self._answer_callback(
+                callback, "Действие устарело.", show_alert=True
+            )
+            return
+        accepted = parts[3] == "yes"
+        if accepted:
+            self.control.paused = False
+            self.control.wake_event.set()
+        session.future.set_result(accepted)
+        await self._answer_callback(
+            callback,
+            "Переключение подтверждено." if accepted else "Переключение отклонено.",
+        )
 
     def _pending_vacancy(self, job_id: str) -> Vacancy | None:
         vacancy = self.database.get(job_id)

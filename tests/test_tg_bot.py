@@ -31,6 +31,7 @@ class FakeBot:
         photo_error: Exception | None = None,
         message_error: Exception | None = None,
     ):
+        self.message_sent = asyncio.Event()
         self.messages: list[dict] = []
         self.rich_messages: list[dict] = []
         self.photos: list[dict] = []
@@ -47,6 +48,7 @@ class FakeBot:
         if self.message_error:
             raise self.message_error
         self.messages.append(kwargs)
+        self.message_sent.set()
 
     async def send_photo(self, **kwargs):
         if self.photo_error:
@@ -302,6 +304,53 @@ def test_resume_clears_runtime_breaker_but_keeps_saved_diagnostics(
     diagnostics = telegram.command("diagnostics", 42)
     assert "breaker: closed" in diagnostics
     assert "last breaker: page_structure_changed" in diagnostics
+
+
+def test_provider_switch_confirmation_is_single_and_owner_only(tmp_path: Path) -> None:
+    telegram, _, _, bot = service(tmp_path)
+
+    async def scenario() -> bool:
+        pending = asyncio.create_task(
+            telegram.request_provider_switch("mistral", "groq", "rate_limit")
+        )
+        await bot.message_sent.wait()
+        callback_data = bot.messages[-1]["reply_markup"].inline_keyboard[0][0].callback_data
+        assert len(callback_data.encode()) <= 64
+        assert await telegram.request_provider_switch(
+            "mistral", "openrouter", "timeout"
+        ) is False
+        await telegram._callback_handler(FakeCallback(callback_data, user_id=7))
+        assert not pending.done()
+        await telegram._callback_handler(FakeCallback(callback_data, user_id=42))
+        return await pending
+
+    assert asyncio.run(scenario()) is True
+
+
+def test_stale_provider_switch_button_does_not_change_state(tmp_path: Path) -> None:
+    telegram, _, _, _ = service(tmp_path)
+    callback = FakeCallback("llm:stale:groq:yes", user_id=42)
+
+    asyncio.run(telegram._callback_handler(callback))
+
+    assert callback.answers[-1]["show_alert"] is True
+    assert "устарело" in callback.answers[-1]["text"].lower()
+
+
+def test_declined_provider_switch_keeps_agent_paused(tmp_path: Path) -> None:
+    telegram, _, _, bot = service(tmp_path)
+
+    async def scenario() -> bool:
+        pending = asyncio.create_task(
+            telegram.request_provider_switch("mistral", "groq", "timeout")
+        )
+        await bot.message_sent.wait()
+        callback_data = bot.messages[-1]["reply_markup"].inline_keyboard[0][1].callback_data
+        await telegram._callback_handler(FakeCallback(callback_data, user_id=42))
+        return await pending
+
+    assert asyncio.run(scenario()) is False
+    assert telegram.control.paused is True
 
 
 def rich_error(error_type: type[Exception], message: str) -> Exception:
