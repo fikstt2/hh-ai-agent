@@ -23,7 +23,7 @@ from hh_client import HHClient, PageState, VacancySummary
 from llm.base import LLMProvider
 from llm.errors import LLMError
 from llm.factory import create_llm_provider
-from llm.mistral_keys import MistralKeyManager
+from llm.session import SessionLLMRouter
 from llm.types import LLMRequest
 from logging_setup import configure_logging
 from tg_bot import AgentControl, TelegramService
@@ -513,14 +513,27 @@ async def _run_services(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def _run_agent_after_llm_ready(
+    settings: Settings,
+    database: Database,
+    hh_client: HHClient,
+    analyzer: VacancyAnalyzer,
+    telegram: TelegramService,
+    control: AgentControl,
+    router: SessionLLMRouter | None,
+) -> None:
+    if router is not None and not await router.start_session():
+        control.paused = True
+    await agent_loop(settings, database, hh_client, analyzer, telegram, control)
+
+
 async def run(settings: Settings) -> None:
     database = Database(settings.database_path)
     database.init()
     backend = create_browser_backend(settings)
     llm_provider = create_llm_provider(settings, database)
-    mistral_keys = (
-        llm_provider if isinstance(llm_provider, MistralKeyManager) else None
-    )
+    router = llm_provider if isinstance(llm_provider, SessionLLMRouter) else None
+    mistral_keys = router.mistral_keys if router is not None else None
     telegram: TelegramService | None = None
     try:
         context = await backend.start()
@@ -542,11 +555,22 @@ async def run(settings: Settings) -> None:
             validate_cover_letter=analyzer.validate_manual_cover_letter,
             rewrite_cover_letter=analyzer.rewrite_cover_letter,
         )
-        if mistral_keys is not None:
-            mistral_keys.set_notifier(telegram.notify)
+        if router is not None:
+            router.set_telegram_handlers(
+                telegram.notify,
+                telegram.request_provider_switch,
+            )
         await _run_services(
             telegram.start_polling(),
-            agent_loop(settings, database, hh_client, analyzer, telegram, control),
+            _run_agent_after_llm_ready(
+                settings,
+                database,
+                hh_client,
+                analyzer,
+                telegram,
+                control,
+                router,
+            ),
             control,
         )
     finally:

@@ -156,17 +156,24 @@ def test_run_shares_mistral_manager_and_assigns_telegram_notifier(
         async def close(self):
             return None
 
-    class FakeMistralManager:
-        def __init__(self):
-            self.notifier = None
+    manager = object()
 
-        def set_notifier(self, notifier):
-            self.notifier = notifier
+    class FakeRouter:
+        mistral_keys = manager
+
+        def __init__(self):
+            self.handlers = None
+
+        def set_telegram_handlers(self, notify, confirm):
+            self.handlers = (notify, confirm)
+
+        async def start_session(self):
+            return True
 
         async def close(self):
             return None
 
-    manager = FakeMistralManager()
+    router = FakeRouter()
 
     class FakeHHClient:
         def __init__(self, *_args):
@@ -202,6 +209,9 @@ def test_run_shares_mistral_manager_and_assigns_telegram_notifier(
         async def notify(self, _text: str) -> None:
             return None
 
+        async def request_provider_switch(self, _current, _next, _error) -> bool:
+            return True
+
         async def start_polling(self) -> None:
             return None
 
@@ -212,9 +222,9 @@ def test_run_shares_mistral_manager_and_assigns_telegram_notifier(
         polling.close()
         worker.close()
 
-    monkeypatch.setattr(main_module, "MistralKeyManager", FakeMistralManager, raising=False)
     monkeypatch.setattr(main_module, "create_browser_backend", lambda _settings: FakeBackend())
-    monkeypatch.setattr(main_module, "create_llm_provider", lambda *_args: manager)
+    monkeypatch.setattr(main_module, "SessionLLMRouter", FakeRouter)
+    monkeypatch.setattr(main_module, "create_llm_provider", lambda *_args: router)
     monkeypatch.setattr(main_module, "HHClient", FakeHHClient)
     monkeypatch.setattr(main_module, "VacancyAnalyzer", FakeAnalyzer)
     monkeypatch.setattr(main_module, "TelegramService", FakeTelegramService)
@@ -223,9 +233,171 @@ def test_run_shares_mistral_manager_and_assigns_telegram_notifier(
     asyncio.run(main_module.run(app_settings))
 
     telegram = captured["telegram"]
-    assert captured["analyzer_provider"] is manager
+    assert captured["analyzer_provider"] is router
     assert captured["telegram_manager"] is manager
-    assert manager.notifier == telegram.notify
+    assert router.handlers == (telegram.notify, telegram.request_provider_switch)
+
+
+def test_run_starts_telegram_before_llm_check_and_search_after_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_settings = settings(tmp_path, "approval")
+    events: list[str] = []
+
+    class FakeBackend:
+        async def start(self):
+            return object()
+
+        async def close(self):
+            return None
+
+    class FakeRouter:
+        mistral_keys = object()
+
+        def set_telegram_handlers(self, _notify, _confirm):
+            events.append("handlers")
+
+        async def start_session(self) -> bool:
+            events.append("healthcheck")
+            return True
+
+        async def close(self):
+            events.append("llm_close")
+
+    class FakeHHClient:
+        def __init__(self, *_args):
+            pass
+
+        async def ensure_login(self) -> bool:
+            return True
+
+    class FakeAnalyzer:
+        def __init__(self, *_args):
+            pass
+
+        def validate_manual_cover_letter(self, text):
+            return text
+
+        async def rewrite_cover_letter(self, *_args):
+            return "rewritten"
+
+    class FakeTelegramService:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def start_polling(self):
+            events.append("polling")
+            await asyncio.Event().wait()
+
+        async def request_provider_switch(self, _current, _target, _error):
+            return True
+
+        async def notify(self, _text):
+            return None
+
+        async def stop(self):
+            return None
+
+    router = FakeRouter()
+
+    async def fake_agent_loop(*args):
+        control = args[-1]
+        events.append("search")
+        control.stop_event.set()
+
+    monkeypatch.setattr(main_module, "create_browser_backend", lambda _settings: FakeBackend())
+    monkeypatch.setattr(main_module, "SessionLLMRouter", FakeRouter)
+    monkeypatch.setattr(main_module, "create_llm_provider", lambda *_args: router)
+    monkeypatch.setattr(main_module, "HHClient", FakeHHClient)
+    monkeypatch.setattr(main_module, "VacancyAnalyzer", FakeAnalyzer)
+    monkeypatch.setattr(main_module, "TelegramService", FakeTelegramService)
+    monkeypatch.setattr(main_module, "agent_loop", fake_agent_loop)
+
+    asyncio.run(main_module.run(app_settings))
+
+    assert events.index("polling") < events.index("healthcheck") < events.index("search")
+
+
+def test_run_keeps_telegram_alive_when_no_llm_is_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_settings = settings(tmp_path, "approval")
+    events: list[str] = []
+
+    class FakeBackend:
+        async def start(self):
+            return object()
+
+        async def close(self):
+            return None
+
+    class FakeRouter:
+        mistral_keys = object()
+
+        def set_telegram_handlers(self, _notify, _confirm):
+            events.append("handlers")
+
+        async def start_session(self) -> bool:
+            events.append("healthcheck")
+            return False
+
+        async def close(self):
+            return None
+
+    class FakeHHClient:
+        def __init__(self, *_args):
+            pass
+
+        async def ensure_login(self) -> bool:
+            return True
+
+    class FakeAnalyzer:
+        def __init__(self, *_args):
+            pass
+
+        def validate_manual_cover_letter(self, text):
+            return text
+
+        async def rewrite_cover_letter(self, *_args):
+            return "rewritten"
+
+    class FakeTelegramService:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def start_polling(self):
+            events.append("polling")
+            await asyncio.Event().wait()
+
+        async def request_provider_switch(self, _current, _target, _error):
+            return True
+
+        async def notify(self, _text):
+            return None
+
+        async def stop(self):
+            return None
+
+    router = FakeRouter()
+
+    async def fake_agent_loop(*args):
+        control = args[-1]
+        assert control.paused is True
+        events.append("paused_loop")
+        control.stop_event.set()
+
+    monkeypatch.setattr(main_module, "create_browser_backend", lambda _settings: FakeBackend())
+    monkeypatch.setattr(main_module, "SessionLLMRouter", FakeRouter)
+    monkeypatch.setattr(main_module, "create_llm_provider", lambda *_args: router)
+    monkeypatch.setattr(main_module, "HHClient", FakeHHClient)
+    monkeypatch.setattr(main_module, "VacancyAnalyzer", FakeAnalyzer)
+    monkeypatch.setattr(main_module, "TelegramService", FakeTelegramService)
+    monkeypatch.setattr(main_module, "agent_loop", fake_agent_loop)
+
+    asyncio.run(main_module.run(app_settings))
+
+    assert events.index("polling") < events.index("healthcheck") < events.index("paused_loop")
+    assert "search" not in events
 
 
 def test_dry_run_records_and_previews_without_pending_actions(tmp_path: Path) -> None:
