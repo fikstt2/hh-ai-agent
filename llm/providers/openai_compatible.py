@@ -17,19 +17,19 @@ from llm.types import LLMRequest, LLMResponse
 
 
 class OpenAICompatibleProvider:
-    name = "openai_compatible"
-
     def __init__(
         self,
         base_url: str,
         api_key: str,
         *,
         json_mode: bool,
+        name: str = "openai_compatible",
         session: Any = None,
     ):
         self.url = f"{base_url.rstrip('/')}/chat/completions"
         self.api_key = api_key
         self.json_mode = json_mode
+        self.name = name
         self._session = session
         self._owns_session = session is None
 

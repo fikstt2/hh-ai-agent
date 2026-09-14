@@ -79,6 +79,12 @@ class LLMSettings:
     openai_compatible_base_url: str
     openai_compatible_api_key: str
     openai_compatible_json_mode: bool
+    groq_api_key: str
+    groq_model: str
+    openrouter_api_key: str
+    openrouter_model: str
+    opencode_api_key: str
+    opencode_model: str
 
 
 @dataclass(frozen=True)
@@ -258,6 +264,19 @@ def load_settings(
     mistral_base_url = values.get("MISTRAL_BASE_URL", "").strip()
     compatible_base_url = values.get("OPENAI_COMPATIBLE_BASE_URL", "").strip()
     compatible_api_key = values.get("OPENAI_COMPATIBLE_API_KEY", "").strip()
+    groq_api_key = values.get("GROQ_API_KEY", "").strip()
+    groq_model = values.get("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+    openrouter_api_key = values.get("OPENROUTER_API_KEY", "").strip()
+    openrouter_model = values.get("OPENROUTER_MODEL", "openrouter/free").strip()
+    opencode_api_key = values.get("OPENCODE_API_KEY", "").strip()
+    opencode_model = values.get("OPENCODE_MODEL", "mimo-v2.5-free").strip()
+    for key, model, model_name in (
+        (groq_api_key, groq_model, "GROQ_MODEL"),
+        (openrouter_api_key, openrouter_model, "OPENROUTER_MODEL"),
+        (opencode_api_key, opencode_model, "OPENCODE_MODEL"),
+    ):
+        if key and not model:
+            errors.append(f"{model_name} is required when its API key is configured")
     if llm_provider == "ollama":
         validate_endpoint("OLLAMA_URL", ollama_url)
     elif llm_provider == "mistral":
@@ -399,6 +418,12 @@ def load_settings(
             openai_compatible_json_mode=boolean(
                 "OPENAI_COMPATIBLE_JSON_MODE", "true"
             ),
+            groq_api_key=groq_api_key,
+            groq_model=groq_model,
+            openrouter_api_key=openrouter_api_key,
+            openrouter_model=openrouter_model,
+            opencode_api_key=opencode_api_key,
+            opencode_model=opencode_model,
         ),
         app_mode=app_mode,
         enable_real_apply=boolean("ENABLE_REAL_APPLY", "false"),

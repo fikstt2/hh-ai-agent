@@ -6,9 +6,11 @@ import pytest
 from llm.errors import (
     LLMAuthenticationError,
     LLMInvalidResponseError,
+    LLMModelUnavailableError,
     LLMPermissionError,
     LLMRateLimitError,
     LLMTransientError,
+    error_for_http_status,
 )
 from llm.providers.ollama import OllamaProvider
 from llm.providers.openai_compatible import OpenAICompatibleProvider
@@ -161,6 +163,27 @@ def test_openai_compatible_can_disable_best_effort_json_mode() -> None:
     asyncio.run(provider.complete(request(structured=True)))
 
     assert "response_format" not in session.calls[0][1]["json"]
+
+
+def test_openai_compatible_adapter_reports_concrete_provider_name() -> None:
+    session = FakeSession(
+        [FakeResponse(data={"choices": [{"message": {"content": "OK"}}]})]
+    )
+    provider = OpenAICompatibleProvider(
+        "https://api.groq.com/openai/v1",
+        "secret",
+        json_mode=False,
+        name="groq",
+        session=session,
+    )
+
+    result = asyncio.run(provider.complete(request()))
+
+    assert result.provider == "groq"
+
+
+def test_http_400_means_model_unavailable() -> None:
+    assert isinstance(error_for_http_status(400), LLMModelUnavailableError)
 
 
 @pytest.mark.parametrize(

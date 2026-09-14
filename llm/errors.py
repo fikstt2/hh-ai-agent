@@ -41,6 +41,10 @@ class LLMInvalidResponseError(LLMError):
     retryable = True
 
 
+class LLMModelUnavailableError(LLMError):
+    category = "model_unavailable"
+
+
 class LLMUnsupportedCapabilityError(LLMError):
     category = "unsupported_capability"
 
@@ -78,6 +82,8 @@ def error_for_http_status(
         except (TypeError, ValueError):
             retry_after = None
         return LLMRateLimitError(retry_after)
+    if status == 400:
+        return LLMModelUnavailableError()
     if status >= 500:
         return LLMTransientError()
     return LLMConfigurationError()

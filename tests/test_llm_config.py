@@ -30,6 +30,30 @@ def test_mistral_accepts_master_key_without_legacy_api_key(tmp_path: Path) -> No
     assert settings.llm.mistral_api_key == ""
 
 
+def test_optional_fallbacks_have_documented_default_models(tmp_path: Path) -> None:
+    settings = load(tmp_path, **mistral_env())
+
+    assert settings.llm.groq_api_key == ""
+    assert settings.llm.groq_model == "openai/gpt-oss-120b"
+    assert settings.llm.openrouter_model == "openrouter/free"
+    assert settings.llm.opencode_model == "mimo-v2.5-free"
+
+
+@pytest.mark.parametrize(
+    ("key_name", "model_name"),
+    [
+        ("GROQ_API_KEY", "GROQ_MODEL"),
+        ("OPENROUTER_API_KEY", "OPENROUTER_MODEL"),
+        ("OPENCODE_API_KEY", "OPENCODE_MODEL"),
+    ],
+)
+def test_configured_fallback_requires_model(
+    tmp_path: Path, key_name: str, model_name: str
+) -> None:
+    with pytest.raises(ConfigError, match=model_name):
+        load(tmp_path, **mistral_env(**{key_name: "secret", model_name: ""}))
+
+
 @pytest.mark.parametrize("master_key", ["", "not-base64", "c2hvcnQ="])
 def test_mistral_rejects_missing_or_invalid_master_key(
     tmp_path: Path, master_key: str
