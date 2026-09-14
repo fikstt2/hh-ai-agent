@@ -297,6 +297,12 @@ class TelegramService:
                 reply_markup=keyboard,
             )
             return await session.future
+        except TelegramAPIError as exc:
+            logger.warning(
+                "provider_switch_notification_failed error=%s",
+                type(exc).__name__,
+            )
+            return False
         finally:
             if self._provider_switch is session:
                 self._provider_switch = None

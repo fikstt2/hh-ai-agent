@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -351,6 +352,69 @@ def test_declined_provider_switch_keeps_agent_paused(tmp_path: Path) -> None:
 
     assert asyncio.run(scenario()) is False
     assert telegram.control.paused is True
+
+
+def test_accepted_provider_switch_unpauses_and_wakes_agent(tmp_path: Path) -> None:
+    telegram, _, _, bot = service(tmp_path)
+
+    async def scenario() -> bool:
+        pending = asyncio.create_task(
+            telegram.request_provider_switch("mistral", "groq", "timeout")
+        )
+        await bot.message_sent.wait()
+        callback_data = bot.messages[-1]["reply_markup"].inline_keyboard[0][0].callback_data
+        await telegram._callback_handler(FakeCallback(callback_data, user_id=42))
+        return await pending
+
+    assert asyncio.run(scenario()) is True
+    assert telegram.control.paused is False
+    assert telegram.control.wake_event.is_set()
+
+
+def test_wrong_provider_switch_button_is_stale(tmp_path: Path) -> None:
+    telegram, _, _, bot = service(tmp_path)
+
+    async def scenario() -> None:
+        pending = asyncio.create_task(
+            telegram.request_provider_switch("mistral", "groq", "timeout")
+        )
+        await bot.message_sent.wait()
+        callback_data = bot.messages[-1]["reply_markup"].inline_keyboard[0][0].callback_data
+        wrong_provider = callback_data.replace(":groq:", ":openrouter:")
+        callback = FakeCallback(wrong_provider, user_id=42)
+        await telegram._callback_handler(callback)
+        assert not pending.done()
+        assert callback.answers[-1]["show_alert"] is True
+        assert "устарело" in callback.answers[-1]["text"].lower()
+        await telegram._callback_handler(
+            FakeCallback(
+                bot.messages[-1]["reply_markup"].inline_keyboard[0][1].callback_data,
+                user_id=42,
+            )
+        )
+        assert await pending is False
+
+    asyncio.run(scenario())
+
+
+def test_provider_switch_notification_error_keeps_agent_paused(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    telegram, _, _, _ = service(
+        tmp_path,
+        message_error=rich_error(TelegramNetworkError, "offline secret"),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(
+            telegram.request_provider_switch("mistral", "groq", "timeout")
+        )
+
+    assert result is False
+    assert telegram.control.paused is True
+    assert telegram._provider_switch is None
+    assert "TelegramNetworkError" in caplog.text
+    assert "offline secret" not in caplog.text
 
 
 def rich_error(error_type: type[Exception], message: str) -> Exception:
