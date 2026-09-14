@@ -199,6 +199,35 @@ def test_start_daily_limit_pauses_without_fallback_confirmation() -> None:
     assert groq.requests == []
 
 
+def test_start_daily_limit_takes_precedence_over_success() -> None:
+    mistral = FakeLLM(
+        "mistral",
+        checks=(
+            CheckResult(True),
+            CheckResult(False, "daily_limit"),
+        ),
+    )
+    groq = FakeLLM("groq")
+    router = SessionLLMRouter(
+        mistral,
+        "mistral-large-latest",
+        (("groq", "openai/gpt-oss-120b", groq),),
+    )
+    telegram = AsyncRecorder(decisions=(True,))
+    paused: list[str] = []
+
+    async def pause(error_type: str) -> None:
+        paused.append(error_type)
+
+    router.set_telegram_handlers(telegram.notify, telegram.confirm)
+    router.set_pause_handler(pause)
+
+    assert asyncio.run(router.start_session()) is False
+    assert paused == ["daily_limit"]
+    assert telegram.values == []
+    assert groq.requests == []
+
+
 @pytest.mark.parametrize("health_error", [LLMDailyLimitError(), LLMConfigurationError()])
 def test_non_switchable_healthcheck_error_does_not_request_next_provider(
     health_error,

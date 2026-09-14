@@ -75,13 +75,13 @@ class SessionLLMRouter:
         self._active_index = 0
         self._unavailable.clear()
         checks = await self.mistral_keys.check_all()
+        if any(result.error_type == "daily_limit" for result in checks):
+            await self._pause_session(LLMDailyLimitError.category)
+            return False
         if any(result.success for result in checks):
             if self._notify is not None:
                 await self._notify("✅ Mistral работает. Сессия запущена.")
             return True
-        if any(result.error_type == "daily_limit" for result in checks):
-            await self._pause_session(LLMDailyLimitError.category)
-            return False
         error_type = next(
             (result.error_type for result in checks if result.error_type),
             LLMNoAvailableKeysError.category,
