@@ -167,6 +167,9 @@ def test_run_shares_mistral_manager_and_assigns_telegram_notifier(
         def set_telegram_handlers(self, notify, confirm):
             self.handlers = (notify, confirm)
 
+        def set_pause_handler(self, _pause):
+            return None
+
         async def start_session(self):
             return True
 
@@ -207,6 +210,9 @@ def test_run_shares_mistral_manager_and_assigns_telegram_notifier(
             captured["telegram_manager"] = mistral_keys
 
         async def notify(self, _text: str) -> None:
+            return None
+
+        async def pause_for_llm(self, _error_type: str) -> None:
             return None
 
         async def request_provider_switch(self, _current, _next, _error) -> bool:
@@ -257,6 +263,9 @@ def test_run_starts_telegram_before_llm_check_and_search_after_success(
         def set_telegram_handlers(self, _notify, _confirm):
             events.append("handlers")
 
+        def set_pause_handler(self, _pause):
+            return None
+
         async def start_session(self) -> bool:
             events.append("healthcheck")
             return True
@@ -295,6 +304,9 @@ def test_run_starts_telegram_before_llm_check_and_search_after_success(
         async def notify(self, _text):
             return None
 
+        async def pause_for_llm(self, _error_type):
+            return None
+
         async def stop(self):
             return None
 
@@ -302,6 +314,7 @@ def test_run_starts_telegram_before_llm_check_and_search_after_success(
 
     async def fake_agent_loop(*args):
         control = args[-1]
+        assert control.llm_ready is True
         events.append("search")
         control.stop_event.set()
 
@@ -336,6 +349,9 @@ def test_run_keeps_telegram_alive_when_no_llm_is_confirmed(
 
         def set_telegram_handlers(self, _notify, _confirm):
             events.append("handlers")
+
+        def set_pause_handler(self, _pause):
+            return None
 
         async def start_session(self) -> bool:
             events.append("healthcheck")
@@ -375,6 +391,9 @@ def test_run_keeps_telegram_alive_when_no_llm_is_confirmed(
         async def notify(self, _text):
             return None
 
+        async def pause_for_llm(self, _error_type):
+            return None
+
         async def stop(self):
             return None
 
@@ -383,6 +402,7 @@ def test_run_keeps_telegram_alive_when_no_llm_is_confirmed(
     async def fake_agent_loop(*args):
         control = args[-1]
         assert control.paused is True
+        assert control.llm_ready is False
         events.append("paused_loop")
         control.stop_event.set()
 

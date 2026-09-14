@@ -255,6 +255,30 @@ def test_pause_resume_and_status_use_live_state(tmp_path: Path) -> None:
     assert control.wake_event.is_set()
 
 
+def test_resume_cannot_bypass_failed_llm_startup(tmp_path: Path) -> None:
+    telegram, _, control, _ = service(tmp_path)
+    control.llm_ready = False
+    control.paused = True
+
+    reply = telegram.command("resume", user_id=42)
+
+    assert reply == "LLM unavailable. Restart the process or confirm a provider switch before resuming."
+    assert control.paused is True
+    assert control.wake_event.is_set() is False
+
+
+def test_pause_for_llm_marks_not_ready_and_notifies(tmp_path: Path) -> None:
+    telegram, _, control, bot = service(tmp_path)
+    control.next_run_at = NOW
+
+    asyncio.run(telegram.pause_for_llm("daily_limit"))
+
+    assert control.llm_ready is False
+    assert control.paused is True
+    assert control.next_run_at is None
+    assert "LLM unavailable" in bot.messages[-1]["text"]
+
+
 def test_diagnostics_shows_last_search_run(tmp_path: Path) -> None:
     telegram, database, control, _ = service(tmp_path)
     add_search_run(database)
@@ -352,6 +376,7 @@ def test_declined_provider_switch_keeps_agent_paused(tmp_path: Path) -> None:
 
     assert asyncio.run(scenario()) is False
     assert telegram.control.paused is True
+    assert telegram.control.llm_ready is False
 
 
 def test_accepted_provider_switch_unpauses_and_wakes_agent(tmp_path: Path) -> None:
@@ -368,6 +393,7 @@ def test_accepted_provider_switch_unpauses_and_wakes_agent(tmp_path: Path) -> No
 
     assert asyncio.run(scenario()) is True
     assert telegram.control.paused is False
+    assert telegram.control.llm_ready is True
     assert telegram.control.wake_event.is_set()
 
 
@@ -412,6 +438,7 @@ def test_provider_switch_notification_error_keeps_agent_paused(
 
     assert result is False
     assert telegram.control.paused is True
+    assert telegram.control.llm_ready is False
     assert telegram._provider_switch is None
     assert "TelegramNetworkError" in caplog.text
     assert "offline secret" not in caplog.text

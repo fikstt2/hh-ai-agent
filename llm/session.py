@@ -8,6 +8,8 @@ from pydantic import BaseModel
 
 from llm.base import LLMProvider
 from llm.errors import (
+    LLMDailyLimitError,
+    LLMError,
     LLMAuthenticationError,
     LLMInvalidResponseError,
     LLMModelUnavailableError,
@@ -47,6 +49,7 @@ class SessionLLMRouter:
         self._unavailable: set[int] = set()
         self._notify: Callable[[str], Awaitable[None]] | None = None
         self._confirm: Callable[[str, str, str], Awaitable[bool]] | None = None
+        self._pause: Callable[[str], Awaitable[None]] | None = None
         self._closed = False
 
     @property
@@ -61,6 +64,13 @@ class SessionLLMRouter:
         self._notify = notify
         self._confirm = confirm
 
+    def set_pause_handler(self, pause: Callable[[str], Awaitable[None]]) -> None:
+        self._pause = pause
+
+    async def _pause_session(self, error_type: str) -> None:
+        if self._pause is not None:
+            await self._pause(error_type)
+
     async def start_session(self) -> bool:
         self._active_index = 0
         self._unavailable.clear()
@@ -70,6 +80,7 @@ class SessionLLMRouter:
                 await self._notify("✅ Mistral работает. Сессия запущена.")
             return True
         if any(result.error_type == "daily_limit" for result in checks):
+            await self._pause_session(LLMDailyLimitError.category)
             return False
         error_type = next(
             (result.error_type for result in checks if result.error_type),
@@ -82,6 +93,9 @@ class SessionLLMRouter:
             _, model, provider = self._providers[self._active_index]
             try:
                 return await provider.generate_text(replace(request, model=model))
+            except LLMDailyLimitError as error:
+                await self._pause_session(error.category)
+                raise
             except SwitchableError as error:
                 if not await self._activate_next(self.name, error.category):
                     raise
@@ -97,6 +111,9 @@ class SessionLLMRouter:
                 return await provider.generate_structured(
                     replace(request, model=model), response_model
                 )
+            except LLMDailyLimitError as error:
+                await self._pause_session(error.category)
+                raise
             except SwitchableError as error:
                 if not await self._activate_next(self.name, error.category):
                     raise
@@ -113,6 +130,7 @@ class SessionLLMRouter:
         while next_index < len(self._providers) and next_index in self._unavailable:
             next_index += 1
         if next_index == len(self._providers) or self._confirm is None:
+            await self._pause_session(error_type)
             return False
 
         next_name, next_model, provider = self._providers[next_index]
@@ -123,6 +141,9 @@ class SessionLLMRouter:
         except SwitchableError as error:
             self._unavailable.add(next_index)
             return await self._offer_next(next_index, next_name, error.category)
+        except LLMError as error:
+            await self._pause_session(error.category)
+            raise
         self._active_index = next_index
         return True
 

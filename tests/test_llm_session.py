@@ -133,6 +133,72 @@ def test_daily_limit_never_requests_fallback_confirmation() -> None:
     assert telegram.values == []
 
 
+def test_daily_limit_pauses_through_handler_without_fallback_confirmation() -> None:
+    mistral = FakeLLM("mistral", outcomes=(LLMDailyLimitError(),))
+    groq = FakeLLM("groq")
+    router = SessionLLMRouter(
+        mistral,
+        "mistral-large-latest",
+        (("groq", "openai/gpt-oss-120b", groq),),
+    )
+    telegram = AsyncRecorder(decisions=(True,))
+    paused: list[str] = []
+
+    async def pause(error_type: str) -> None:
+        paused.append(error_type)
+
+    router.set_telegram_handlers(telegram.notify, telegram.confirm)
+    router.set_pause_handler(pause)
+
+    with pytest.raises(LLMDailyLimitError):
+        asyncio.run(router.generate_text(request()))
+
+    assert paused == ["daily_limit"]
+    assert telegram.values == []
+
+
+def test_exhausted_chain_pauses_through_handler() -> None:
+    mistral = FakeLLM("mistral", outcomes=(LLMNoAvailableKeysError(),))
+    router = SessionLLMRouter(mistral, "mistral-large-latest", ())
+    paused: list[str] = []
+
+    async def pause(error_type: str) -> None:
+        paused.append(error_type)
+
+    router.set_pause_handler(pause)
+
+    with pytest.raises(LLMNoAvailableKeysError):
+        asyncio.run(router.generate_text(request()))
+
+    assert paused == ["no_available_keys"]
+
+
+def test_start_daily_limit_pauses_without_fallback_confirmation() -> None:
+    mistral = FakeLLM(
+        "mistral",
+        checks=(CheckResult(False, "daily_limit"),),
+    )
+    groq = FakeLLM("groq")
+    router = SessionLLMRouter(
+        mistral,
+        "mistral-large-latest",
+        (("groq", "openai/gpt-oss-120b", groq),),
+    )
+    telegram = AsyncRecorder(decisions=(True,))
+    paused: list[str] = []
+
+    async def pause(error_type: str) -> None:
+        paused.append(error_type)
+
+    router.set_telegram_handlers(telegram.notify, telegram.confirm)
+    router.set_pause_handler(pause)
+
+    assert asyncio.run(router.start_session()) is False
+    assert paused == ["daily_limit"]
+    assert telegram.values == []
+    assert groq.requests == []
+
+
 @pytest.mark.parametrize("health_error", [LLMDailyLimitError(), LLMConfigurationError()])
 def test_non_switchable_healthcheck_error_does_not_request_next_provider(
     health_error,
@@ -149,7 +215,13 @@ def test_non_switchable_healthcheck_error_does_not_request_next_provider(
         ),
     )
     telegram = AsyncRecorder(decisions=(True, True))
+    paused: list[str] = []
+
+    async def pause(error_type: str) -> None:
+        paused.append(error_type)
+
     router.set_telegram_handlers(telegram.notify, telegram.confirm)
+    router.set_pause_handler(pause)
 
     with pytest.raises(type(health_error)):
         asyncio.run(router.generate_text(request()))
@@ -157,6 +229,7 @@ def test_non_switchable_healthcheck_error_does_not_request_next_provider(
     assert len(groq.requests) == 1
     assert openrouter.requests == []
     assert telegram.values == [("mistral", "groq", "no_available_keys")]
+    assert paused == [health_error.category]
 
 
 def test_failed_healthcheck_decline_keeps_previous_provider_active() -> None:

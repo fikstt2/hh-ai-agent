@@ -62,6 +62,7 @@ PROVIDER_LABELS = {
 @dataclass
 class AgentControl:
     paused: bool = False
+    llm_ready: bool = True
     circuit_reason: str = ""
     consecutive_search_errors: int = 0
     next_run_at: datetime | None = None
@@ -136,6 +137,11 @@ class TelegramService:
             logger.info("agent_paused")
             return "Agent paused."
         if name == "resume":
+            if not self.control.llm_ready:
+                return (
+                    "LLM unavailable. Restart the process or confirm a provider "
+                    "switch before resuming."
+                )
             self.control.paused = False
             self.control.circuit_reason = ""
             self.control.consecutive_search_errors = 0
@@ -268,7 +274,9 @@ class TelegramService:
         if self._provider_switch is not None:
             return False
         token = secrets.token_urlsafe(6)
+        self.control.llm_ready = False
         self.control.paused = True
+        self.control.next_run_at = None
         session = ProviderSwitchSession(
             token=token,
             provider_name=next_provider,
@@ -745,6 +753,7 @@ class TelegramService:
             return
         accepted = parts[3] == "yes"
         if accepted:
+            self.control.llm_ready = True
             self.control.paused = False
             self.control.wake_event.set()
         session.future.set_result(accepted)
@@ -1125,6 +1134,20 @@ class TelegramService:
 
     async def notify(self, text: str) -> None:
         await self.bot.send_message(chat_id=self.settings.tg_user_id, text=text)
+
+    async def pause_for_llm(self, error_type: str) -> None:
+        self.control.llm_ready = False
+        self.control.paused = True
+        self.control.next_run_at = None
+        try:
+            await self.notify(
+                f"LLM unavailable ({error_type}). Agent paused. Restart the process "
+                "or confirm a provider switch before resuming."
+            )
+        except TelegramAPIError:
+            logger.warning(
+                "llm_pause_notification_failed error_type=%s", error_type
+            )
 
     async def request_captcha(
         self, screenshot: Path, title: str, timeout_seconds: int

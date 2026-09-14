@@ -522,8 +522,12 @@ async def _run_agent_after_llm_ready(
     control: AgentControl,
     router: SessionLLMRouter | None,
 ) -> None:
-    if router is not None and not await router.start_session():
-        control.paused = True
+    if router is not None:
+        control.llm_ready = False
+        ready = await router.start_session()
+        control.llm_ready = ready
+        if not ready:
+            control.paused = True
     await agent_loop(settings, database, hh_client, analyzer, telegram, control)
 
 
@@ -560,6 +564,7 @@ async def run(settings: Settings) -> None:
                 telegram.notify,
                 telegram.request_provider_switch,
             )
+            router.set_pause_handler(telegram.pause_for_llm)
         await _run_services(
             telegram.start_polling(),
             _run_agent_after_llm_ready(
