@@ -20,9 +20,10 @@ from hh_client import (
     VacancySearchResult,
     VacancySummary,
 )
-from llm.errors import LLMAuthenticationError
+from llm.errors import LLMAuthenticationError, LLMDailyLimitError, LLMTimeoutError
 from llm.managed import ManagedLLMProvider
 from llm.providers.fake import FakeProvider
+from llm.types import LLMResponse
 import main as main_module
 from main import agent_loop, process_vacancy
 from tests.test_config import VALID_ENV, write_profile
@@ -141,6 +142,103 @@ def matching_details() -> VacancyDetails:
         experience="Опыт не требуется",
         company_url="https://hh.ru/employer/123",
     )
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_search_cycle_retries_failed_assessment_after_delay(
+    tmp_path: Path, recovers: bool
+) -> None:
+    app_settings = settings(tmp_path, "approval")
+    database = Database(app_settings.database_path)
+    database.init()
+    delay = timedelta(minutes=app_settings.check_interval_minutes)
+
+    class CycleHHClient(FakeHHClient):
+        async def search_vacancies(self, *_args):
+            return VacancySearchResult([SUMMARY], 1, 0)
+
+        async def check_messages(self, _notifier):
+            pass
+
+    outcomes = [LLMTimeoutError() for _ in range(3)]
+    if recovers:
+        outcomes = [
+            LLMTimeoutError(),
+            LLMResponse(
+                '{"suitable": true, "role_match": true, "seniority": "junior", '
+                '"confidence": 0.91, "reason": "Есть нужный опыт."}', "fake", "model",
+            ),
+            LLMResponse("У меня есть опыт разработки на Python.", "fake", "model"),
+        ]
+    adapter = FakeProvider(outcomes)
+    provider = ManagedLLMProvider(adapter, database, max_retries=0, max_requests_per_day=100)
+    analyzer = VacancyAnalyzer(app_settings, provider)
+    telegram = FakeTelegram()
+    control = AgentControl()
+    hh_client = CycleHHClient(matching_details())
+
+    def cycle(at: datetime):
+        return asyncio.run(main_module.run_search_cycle(
+            app_settings, Database(app_settings.database_path), hh_client,
+            analyzer, telegram, control, now_factory=lambda: at,
+        ))
+
+    first = cycle(NOW)
+    assert first.rejected_by_llm == 0
+    assert first.error_reasons == {"analysis_timeout": 1}
+    assert database.get(SUMMARY.id).status is VacancyStatus.DISCOVERED
+    database.init()
+    cycle(NOW + delay - timedelta(seconds=1))
+    assert len(adapter.requests) == 1
+
+    control.paused = True
+    cycle(NOW + delay)
+    assert len(adapter.requests) == 1
+    control.paused = False
+    control.llm_ready = False
+    cycle(NOW + delay)
+    assert len(adapter.requests) == 1
+    control.llm_ready = True
+
+    cycle(NOW + delay)
+    cycle(NOW + 2 * delay)
+    cycle(NOW + 3 * delay)
+    vacancy = database.get(SUMMARY.id)
+    if recovers:
+        assert [request.operation for request in adapter.requests] == [
+            "vacancy_analysis", "vacancy_analysis", "cover_letter",
+        ]
+        assert vacancy.status is VacancyStatus.PENDING_APPROVAL
+        assert vacancy.error_text == ""
+        assert telegram.previews == [(SUMMARY.id, True)]
+    else:
+        assert len(adapter.requests) == 3
+        assert vacancy.status is VacancyStatus.APPLY_FAILED
+        assert vacancy.llm_decision is None
+        assert vacancy.analysis_attempts == 3
+        assert vacancy.error_text == "analysis_timeout"
+        assert telegram.previews == []
+
+
+def test_daily_limit_defers_assessment_without_spending_retry(tmp_path: Path) -> None:
+    app_settings = settings(tmp_path, "dry_run")
+    database = Database(app_settings.database_path)
+    database.init()
+
+    class DailyLimitAnalyzer(FakeAnalyzer):
+        async def assess(self, *_args):
+            raise LLMDailyLimitError()
+
+    result = asyncio.run(process_vacancy(
+        SUMMARY, app_settings, database, FakeHHClient(matching_details()),
+        DailyLimitAnalyzer(), FakeTelegram(), now_factory=lambda: NOW,
+    ))
+
+    vacancy = database.get(SUMMARY.id)
+    assert result.reason == "analysis_daily_limit"
+    assert vacancy.status is VacancyStatus.DISCOVERED
+    assert vacancy.analysis_attempts == 0
+    assert database.unprocessed_discovered(now=NOW) == []
 
 
 def test_run_shares_mistral_manager_and_assigns_telegram_notifier(
@@ -707,7 +805,7 @@ def test_matching_vacancy_reads_company_once_and_persists_details(
     assert vacancy.work_format == "REMOTE"
 
 
-def test_browser_read_error_is_persisted_as_apply_failed(tmp_path: Path) -> None:
+def test_browser_read_error_is_scheduled_for_retry(tmp_path: Path) -> None:
     app_settings = settings(tmp_path, "dry_run")
     database = Database(app_settings.database_path)
     database.init()
@@ -729,11 +827,12 @@ def test_browser_read_error_is_persisted_as_apply_failed(tmp_path: Path) -> None
     )
 
     vacancy = database.get("job-1")
-    assert vacancy.status is VacancyStatus.APPLY_FAILED
+    assert vacancy.status is VacancyStatus.DISCOVERED
+    assert vacancy.analysis_retry_at is not None
     assert "navigation failed" in vacancy.error_text
 
 
-def test_llm_failure_rejects_vacancy_without_requesting_approval(
+def test_llm_authentication_error_records_failure_without_requesting_approval(
     tmp_path: Path,
 ) -> None:
     app_settings = settings(tmp_path, "approval")
@@ -761,7 +860,10 @@ def test_llm_failure_rejects_vacancy_without_requesting_approval(
     )
 
     vacancy = database.get("job-1")
-    assert vacancy.status is VacancyStatus.REJECTED_BY_LLM
+    assert vacancy.status is VacancyStatus.APPLY_FAILED
+    assert vacancy.llm_decision is None
+    assert vacancy.error_text == "analysis_authentication"
+    assert vacancy.analysis_retry_at is None
     assert vacancy.cover_letter == ""
     assert telegram.previews == []
 
@@ -1154,7 +1256,113 @@ def test_preview_error_is_safe_and_counted_as_telegram_error(
 
     assert result.outcome == "other_error"
     assert result.reason == "telegram_error"
-    assert database.get(SUMMARY.id).status is VacancyStatus.APPLY_FAILED
+    vacancy = database.get(SUMMARY.id)
+    assert vacancy.status is VacancyStatus.DISCOVERED
+    assert vacancy.llm_decision is True
+    assert vacancy.cover_letter
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "approval"])
+def test_failed_preview_retries_only_delivery_after_reopening_database(
+    tmp_path: Path, mode: str
+) -> None:
+    app_settings = settings(tmp_path, mode)
+    database = Database(app_settings.database_path)
+    database.init()
+    analyzer = CountingAnalyzer()
+    hh = FakeHHClient(matching_details())
+    failure_at = NOW + timedelta(seconds=20)
+    moment = NOW
+
+    class RetryTelegram(FakeTelegram):
+        cards = []
+
+        async def send_preview(self, vacancy, include_actions, previously_sent=False):
+            nonlocal moment
+            self.cards.append(vacancy)
+            await super().send_preview(vacancy, include_actions, previously_sent)
+            if len(self.cards) == 1:
+                moment = failure_at
+                raise TelegramNetworkError(
+                    method=SendMessage(chat_id=42, text="preview"), message="offline"
+                )
+
+    telegram = RetryTelegram()
+    first = asyncio.run(process_vacancy(
+        SUMMARY, app_settings, database, hh, analyzer, telegram, now_factory=lambda: moment,
+    ))
+    assert first.reason == "telegram_error"
+
+    class NoVacancyRead(FakeHHClient):
+        async def read_vacancy(self, *args):
+            raise AssertionError("preview retry must not reread the vacancy")
+
+        async def search_vacancies(self, *args):
+            return VacancySearchResult([], 0, 0)
+
+        async def check_messages(self, *args):
+            pass
+
+    reopened = Database(app_settings.database_path)
+    reopened.init()
+    assert not reopened.approve(
+        SUMMARY.id, 42, 42, NOW, 30, approval_revision=telegram.cards[0].approval_revision
+    )
+    delay = timedelta(minutes=app_settings.check_interval_minutes)
+    due = failure_at + delay
+    retry_hh = NoVacancyRead(matching_details())
+    for moment, expected_count in [(NOW + delay, 1), (due, 2), (due, 2)]:
+        asyncio.run(main_module.run_search_cycle(
+            app_settings, reopened, retry_hh, analyzer, telegram, AgentControl(),
+            now_factory=lambda: moment,
+        ))
+        assert len(telegram.cards) == expected_count
+
+    first_card, second_card = telegram.cards
+    assert first_card.cover_letter == second_card.cover_letter
+    assert first_card.fit_summary == second_card.fit_summary
+    assert first_card.confidence == second_card.confidence
+    assert telegram.previews == [(SUMMARY.id, mode == "approval")] * 2
+    assert analyzer.assess_calls == 1
+    if mode == "approval":
+        assert not reopened.approve(
+            SUMMARY.id, 42, 42, due, 30, approval_revision=first_card.approval_revision
+        )
+        assert reopened.approve(
+            SUMMARY.id, 42, 42, due, 30, approval_revision=second_card.approval_revision
+        )
+
+
+def test_preview_delivery_stops_after_bounded_attempts(tmp_path: Path) -> None:
+    app_settings = settings(tmp_path, "approval")
+    database = Database(app_settings.database_path)
+    database.init()
+    analyzer = CountingAnalyzer()
+
+    class OfflineTelegram(FakeTelegram):
+        async def send_preview(self, vacancy, include_actions, previously_sent=False):
+            await super().send_preview(vacancy, include_actions, previously_sent)
+            raise TelegramNetworkError(
+                method=SendMessage(chat_id=42, text="preview"), message="offline"
+            )
+
+    telegram = OfflineTelegram()
+    for index in range(main_module.PROCESSING_MAX_ATTEMPTS + 2):
+        asyncio.run(process_vacancy(
+            SUMMARY, app_settings, database, FakeHHClient(matching_details()), analyzer,
+            telegram, now_factory=lambda: NOW + timedelta(
+                minutes=index * app_settings.check_interval_minutes
+            ),
+        ))
+        database = Database(app_settings.database_path)
+        database.init()
+
+    assert len(telegram.previews) == main_module.PROCESSING_MAX_ATTEMPTS
+    assert analyzer.assess_calls == 1
+    vacancy = database.get(SUMMARY.id)
+    assert vacancy.status is VacancyStatus.APPLY_FAILED
+    assert vacancy.llm_decision is True and vacancy.cover_letter
+    assert not database.approve(SUMMARY.id, 42, 42, NOW, 30)
 
 
 def test_search_cycle_without_cards_saves_stats_and_notifies_once(
@@ -1573,3 +1781,64 @@ def test_breaker_opens_for_mass_technical_failures(tmp_path: Path) -> None:
         stats.record(main_module.VacancyProcessResult("other_error", page_state=state))
 
     assert stats.circuit_reason(app_settings) == "technical_failure_ratio"
+
+
+@pytest.mark.parametrize("error_type", [LLMTimeoutError, LLMDailyLimitError])
+def test_cover_letter_llm_error_is_scheduled_for_retry(tmp_path: Path, error_type):
+    app_settings = settings(tmp_path, "approval")
+    database = Database(app_settings.database_path)
+    database.init()
+
+    class FailingAnalyzer(FakeAnalyzer):
+        async def generate_cover_letter(self, title, description):
+            raise error_type()
+
+    result = asyncio.run(
+        process_vacancy(
+            SUMMARY,
+            app_settings,
+            database,
+            FakeHHClient(matching_details()),
+            FailingAnalyzer(),
+            FakeTelegram(),
+            now_factory=lambda: NOW,
+        )
+    )
+
+    vacancy = database.get(SUMMARY.id)
+    assert result.reason == f"cover_letter_{error_type.category}"
+    assert vacancy.status is VacancyStatus.DISCOVERED
+    assert vacancy.analysis_retry_at is not None
+    assert vacancy.analysis_attempts == int(error_type.retryable)
+
+
+def test_vacancy_read_retry_refreshes_on_recovery(tmp_path: Path):
+    app_settings = settings(tmp_path, "approval")
+    database = Database(app_settings.database_path)
+    database.init()
+    hh_client = FakeHHClient(VacancyDetails(SUMMARY, PageState.CAPTCHA_DETECTED))
+    telegram = FakeTelegram()
+    analyzer = FakeAnalyzer()
+
+    async def process(when):
+        return await process_vacancy(
+            SUMMARY, app_settings, database, hh_client, analyzer, telegram,
+            now_factory=lambda: when,
+        )
+
+    async def retry():
+        assert (await process(NOW)).reason == "captcha_detected"
+        hh_client.details = matching_details()
+        assert (await process(NOW)).outcome == "ignored"
+        retry_at = NOW + timedelta(minutes=app_settings.check_interval_minutes)
+        assert (await process(retry_at)).outcome == "telegram_card"
+
+    asyncio.run(retry())
+
+    vacancy = database.get(SUMMARY.id)
+    assert vacancy.status is VacancyStatus.PENDING_APPROVAL
+    assert vacancy.company == matching_details().company
+    assert vacancy.company_url == matching_details().company_url
+    assert vacancy.work_format == matching_details().work_format
+    assert vacancy.description_hash
+    assert telegram.previews == [(SUMMARY.id, True)]

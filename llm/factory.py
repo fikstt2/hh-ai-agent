@@ -4,16 +4,13 @@ from llm.base import LLMProvider
 from llm.errors import LLMConfigurationError
 from llm.managed import ManagedLLMProvider
 from llm.mistral_keys import MistralKeyManager
-from llm.providers.ollama import OllamaProvider
 from llm.providers.openai_compatible import OpenAICompatibleProvider
 from llm.session import SessionLLMRouter
 
 
 def create_llm_provider(settings: Settings, database: Database) -> LLMProvider:
     config = settings.llm
-    if config.provider == "ollama":
-        adapter = OllamaProvider(config.ollama_url)
-    elif config.provider == "mistral":
+    if config.provider == "mistral":
         mistral = MistralKeyManager(config, database)
         fallback_configs = (
             (

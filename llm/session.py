@@ -150,7 +150,7 @@ class SessionLLMRouter:
     @staticmethod
     def _healthcheck_request(model: str) -> LLMRequest:
         return LLMRequest(
-            "Return only OK.", "Reply OK.", model, 0, 8, 30, "healthcheck"
+            "Return only OK.", "Reply OK.", model, 0, 64, 30, "healthcheck"
         )
 
     async def close(self) -> None:

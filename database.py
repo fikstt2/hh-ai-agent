@@ -21,6 +21,7 @@ class VacancyStatus(str, Enum):
     SKIPPED = "skipped"
     APPLIED = "applied"
     APPLY_FAILED = "apply_failed"
+    SUBMISSION_UNKNOWN = "submission_unknown"
     EXPIRED = "expired"
 
 
@@ -44,6 +45,7 @@ class Vacancy:
     cover_letter: str
     status: VacancyStatus
     discovered_at: str
+    approval_revision: int
     approval_requested_at: str | None
     approval_expires_at: str | None
     approved_at: str | None
@@ -52,6 +54,10 @@ class Vacancy:
     applied_at: str | None
     approver_id: int | None
     error_text: str
+    analysis_attempts: int
+    analysis_retry_at: str | None
+    preview_with_actions: bool | None
+    preview_attempts: int
 
 
 @dataclass(frozen=True)
@@ -141,7 +147,45 @@ class Database:
     def init(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         statuses = ", ".join(f"'{status.value}'" for status in VacancyStatus)
+        vacancy_schema = f"""
+        CREATE TABLE IF NOT EXISTS vacancies (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            company TEXT NOT NULL DEFAULT '',
+            company_url TEXT NOT NULL DEFAULT '',
+            company_rating REAL,
+            company_reviews_count INTEGER,
+            url TEXT NOT NULL,
+            description_hash TEXT NOT NULL DEFAULT '',
+            search_query TEXT NOT NULL DEFAULT '',
+            employment_form TEXT NOT NULL DEFAULT 'unknown',
+            work_format TEXT NOT NULL DEFAULT 'unknown',
+            llm_decision INTEGER,
+            llm_reason TEXT NOT NULL DEFAULT '',
+            fit_summary TEXT NOT NULL DEFAULT '',
+            confidence REAL,
+            cover_letter TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL CHECK (status IN ({statuses})),
+            discovered_at TEXT NOT NULL,
+            approval_revision INTEGER NOT NULL DEFAULT 0,
+            approval_requested_at TEXT,
+            approval_expires_at TEXT,
+            approved_at TEXT,
+            applying_at TEXT,
+            submit_attempted_at TEXT,
+            applied_at TEXT,
+            approver_id INTEGER,
+            permit_hash TEXT,
+            error_text TEXT NOT NULL DEFAULT '',
+            analysis_attempts INTEGER NOT NULL DEFAULT 0,
+            analysis_retry_at TEXT,
+            preview_with_actions INTEGER,
+            preview_attempts INTEGER NOT NULL DEFAULT 0,
+            preview_retry_at TEXT
+        )
+        """
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS applied_jobs (
@@ -162,45 +206,7 @@ class Database:
                 )
                 """
             )
-            connection.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS vacancies (
-                    id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    company TEXT NOT NULL DEFAULT '',
-                    company_url TEXT NOT NULL DEFAULT '',
-                    company_rating REAL,
-                    company_reviews_count INTEGER,
-                    url TEXT NOT NULL,
-                    description_hash TEXT NOT NULL DEFAULT '',
-                    search_query TEXT NOT NULL DEFAULT '',
-                    employment_form TEXT NOT NULL DEFAULT 'unknown',
-                    work_format TEXT NOT NULL DEFAULT 'unknown',
-                    llm_decision INTEGER,
-                    llm_reason TEXT NOT NULL DEFAULT '',
-                    fit_summary TEXT NOT NULL DEFAULT '',
-                    confidence REAL,
-                    cover_letter TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL CHECK (status IN ({statuses})),
-                    discovered_at TEXT NOT NULL,
-                    approval_requested_at TEXT,
-                    approval_expires_at TEXT,
-                    approved_at TEXT,
-                    applying_at TEXT,
-                    submit_attempted_at TEXT,
-                    applied_at TEXT,
-                    approver_id INTEGER,
-                    permit_hash TEXT,
-                    error_text TEXT NOT NULL DEFAULT ''
-                )
-                """
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS vacancies_status_idx ON vacancies(status)"
-            )
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS vacancies_applied_at_idx ON vacancies(applied_at)"
-            )
+            connection.execute(vacancy_schema)
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS llm_requests (
@@ -291,12 +297,54 @@ class Database:
                 "employment_form": "TEXT NOT NULL DEFAULT 'unknown'",
                 "work_format": "TEXT NOT NULL DEFAULT 'unknown'",
                 "fit_summary": "TEXT NOT NULL DEFAULT ''",
+                "analysis_attempts": "INTEGER NOT NULL DEFAULT 0",
+                "analysis_retry_at": "TEXT",
+                "approval_revision": "INTEGER NOT NULL DEFAULT 0",
+                "preview_with_actions": "INTEGER",
+                "preview_attempts": "INTEGER NOT NULL DEFAULT 0",
+                "preview_retry_at": "TEXT",
             }
             for name, definition in migrations.items():
                 if name not in columns:
                     connection.execute(
                         f"ALTER TABLE vacancies ADD COLUMN {name} {definition}"
                     )
+
+            schema = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vacancies'"
+            ).fetchone()[0]
+            if "CHECK" in schema.upper() and "'submission_unknown'" not in schema:
+                # SQLite cannot alter a CHECK constraint in place.
+                connection.execute("ALTER TABLE vacancies RENAME TO vacancies_before_unknown")
+                connection.execute(vacancy_schema)
+                shared_columns = ", ".join(
+                    row["name"] for row in connection.execute("PRAGMA table_info(vacancies)")
+                    if row["name"] in columns or row["name"] in migrations
+                )
+                connection.execute(
+                    f"INSERT INTO vacancies ({shared_columns}) "
+                    f"SELECT {shared_columns} FROM vacancies_before_unknown"
+                )
+                connection.execute("DROP TABLE vacancies_before_unknown")
+
+            if "preview_with_actions" not in columns:
+                connection.execute(
+                    """
+                    UPDATE vacancies
+                    SET llm_decision = 1, preview_with_actions = approval_requested_at IS NOT NULL,
+                        preview_attempts = MAX(1, analysis_attempts),
+                        preview_retry_at = analysis_retry_at, analysis_retry_at = NULL
+                    WHERE status = ? AND error_text = 'telegram_error' AND trim(cover_letter) <> ''
+                    """,
+                    (VacancyStatus.DISCOVERED.value,),
+                )
+
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS vacancies_status_idx ON vacancies(status)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS vacancies_applied_at_idx ON vacancies(applied_at)"
+            )
 
     @staticmethod
     def _vacancy(row: sqlite3.Row | None) -> Vacancy | None:
@@ -321,6 +369,7 @@ class Database:
             cover_letter=row["cover_letter"],
             status=VacancyStatus(row["status"]),
             discovered_at=row["discovered_at"],
+            approval_revision=row["approval_revision"],
             approval_requested_at=row["approval_requested_at"],
             approval_expires_at=row["approval_expires_at"],
             approved_at=row["approved_at"],
@@ -329,6 +378,12 @@ class Database:
             applied_at=row["applied_at"],
             approver_id=row["approver_id"],
             error_text=row["error_text"],
+            analysis_attempts=row["analysis_attempts"],
+            analysis_retry_at=row["analysis_retry_at"],
+            preview_with_actions=(
+                bool(row["preview_with_actions"]) if row["preview_with_actions"] is not None else None
+            ),
+            preview_attempts=row["preview_attempts"],
         )
 
     def discover(
@@ -369,6 +424,29 @@ class Database:
             )
             return cursor.rowcount == 1
 
+    def refresh_discovered_details(
+        self,
+        job_id: str,
+        *,
+        company: str,
+        company_url: str,
+        description_hash: str,
+        employment_form: str,
+        work_format: str,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE vacancies
+                SET company = ?, company_url = ?, description_hash = ?,
+                    employment_form = ?, work_format = ?
+                WHERE id = ? AND status = ? AND preview_with_actions IS NULL
+                """,
+                (company, company_url, description_hash, employment_form, work_format,
+                 job_id, VacancyStatus.DISCOVERED.value),
+            )
+            return cursor.rowcount == 1
+
     def store_company_details(
         self,
         job_id: str,
@@ -393,17 +471,40 @@ class Database:
                 connection.execute("SELECT * FROM vacancies WHERE id = ?", (job_id,)).fetchone()
             )
 
-    def unprocessed_discovered(self) -> list[Vacancy]:
+    def unprocessed_discovered(self, *, now: datetime | None = None) -> list[Vacancy]:
+        due_at = _iso(now or datetime.now(UTC))
         with self._connect() as connection:
             rows = connection.execute(
                 """
                 SELECT * FROM vacancies
-                WHERE status = ? AND llm_decision IS NULL
+                WHERE status = ? AND (
+                    (llm_decision IS NULL AND (analysis_retry_at IS NULL OR analysis_retry_at <= ?))
+                    OR (preview_with_actions IS NOT NULL AND (preview_retry_at IS NULL OR preview_retry_at <= ?))
+                )
                 ORDER BY discovered_at
                 """,
-                (VacancyStatus.DISCOVERED.value,),
+                (VacancyStatus.DISCOVERED.value, due_at, due_at),
             ).fetchall()
             return [self._vacancy(row) for row in rows]
+
+    def record_processing_failure(
+        self, job_id: str, *, reason: str, retry_at: datetime | None, attempts: int
+    ) -> bool:
+        status = VacancyStatus.DISCOVERED if retry_at is not None else VacancyStatus.APPLY_FAILED
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE vacancies SET status = ?, error_text = ?, analysis_retry_at = ?,
+                    analysis_attempts = ?, llm_decision = NULL
+                WHERE id = ? AND status IN (?, ?) AND preview_with_actions IS NULL
+                """,
+                (
+                    status.value, reason, _iso(retry_at) if retry_at is not None else None,
+                    attempts, job_id, VacancyStatus.DISCOVERED.value,
+                    VacancyStatus.PENDING_APPROVAL.value,
+                ),
+            )
+            return cursor.rowcount == 1
 
     def transition(
         self,
@@ -422,12 +523,15 @@ class Database:
         allowed_fields = {"llm_decision", "llm_reason", "confidence", "cover_letter", "error_text"}
         if unknown := set(fields) - allowed_fields:
             raise ValueError(f"Unsupported transition fields: {', '.join(sorted(unknown))}")
-        assignments = ["status = ?", *(f"{name} = ?" for name in fields)]
+        assignments = [
+            "status = ?", "analysis_retry_at = NULL", *(f"{name} = ?" for name in fields)
+        ]
         values = [target.value, *fields.values(), job_id, *(status.value for status in expected_statuses)]
         placeholders = ", ".join("?" for _ in expected_statuses)
         with self._connect() as connection:
             cursor = connection.execute(
-                f"UPDATE vacancies SET {', '.join(assignments)} WHERE id = ? AND status IN ({placeholders})",
+                f"UPDATE vacancies SET {', '.join(assignments)} "
+                f"WHERE id = ? AND status IN ({placeholders}) AND preview_with_actions IS NULL",
                 values,
             )
             return cursor.rowcount == 1
@@ -449,8 +553,9 @@ class Database:
                 UPDATE vacancies SET
                     status = ?, cover_letter = ?, llm_decision = ?,
                     llm_reason = ?, fit_summary = ?, confidence = ?, approval_requested_at = ?,
-                    approval_expires_at = NULL, error_text = ''
-                WHERE id = ? AND status = ?
+                    approval_revision = approval_revision + 1,
+                    approval_expires_at = NULL, error_text = '', analysis_retry_at = NULL
+                WHERE id = ? AND status = ? AND preview_with_actions IS NULL
                 """,
                 (
                     VacancyStatus.PENDING_APPROVAL.value,
@@ -469,7 +574,10 @@ class Database:
     def update_pending_cover_letter(self, job_id: str, cover_letter: str) -> bool:
         with self._connect() as connection:
             cursor = connection.execute(
-                "UPDATE vacancies SET cover_letter = ? WHERE id = ? AND status = ?",
+                """
+                UPDATE vacancies SET cover_letter = ?, approval_revision = approval_revision + 1
+                WHERE id = ? AND status = ?
+                """,
                 (cover_letter, job_id, VacancyStatus.PENDING_APPROVAL.value),
             )
             return cursor.rowcount == 1
@@ -483,13 +591,15 @@ class Database:
         llm_reason: str,
         confidence: float,
         fit_summary: str = "",
+        preview_with_actions: bool | None = None,
     ) -> bool:
         with self._connect() as connection:
             cursor = connection.execute(
                 """
                 UPDATE vacancies SET cover_letter = ?, llm_decision = ?,
-                    llm_reason = ?, fit_summary = ?, confidence = ?
-                WHERE id = ? AND status = ?
+                    llm_reason = ?, fit_summary = ?, confidence = ?, error_text = '',
+                    analysis_retry_at = NULL, preview_with_actions = ?
+                WHERE id = ? AND status = ? AND preview_with_actions IS NULL
                 """,
                 (
                     cover_letter,
@@ -497,8 +607,72 @@ class Database:
                     llm_reason,
                     fit_summary,
                     confidence,
+                    preview_with_actions,
                     job_id,
                     VacancyStatus.DISCOVERED.value,
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def begin_preview_attempt(
+        self, job_id: str, *, now: datetime, retry_at: datetime, max_attempts: int
+    ) -> Vacancy | None:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            due = (job_id, VacancyStatus.DISCOVERED.value, _iso(now), max_attempts)
+            connection.execute(
+                """
+                UPDATE vacancies SET status = ?, preview_with_actions = NULL,
+                    preview_retry_at = NULL, error_text = 'telegram_error'
+                WHERE id = ? AND status = ? AND preview_with_actions IS NOT NULL
+                    AND (preview_retry_at IS NULL OR preview_retry_at <= ?)
+                    AND preview_attempts >= ?
+                """,
+                (VacancyStatus.APPLY_FAILED.value, *due),
+            )
+            row = connection.execute(
+                """
+                UPDATE vacancies SET preview_attempts = preview_attempts + 1,
+                    preview_retry_at = ?, approval_revision = approval_revision + 1
+                WHERE id = ? AND status = ? AND preview_with_actions IS NOT NULL
+                    AND (preview_retry_at IS NULL OR preview_retry_at <= ?)
+                    AND preview_attempts < ?
+                RETURNING *
+                """,
+                (_iso(retry_at), *due),
+            ).fetchone()
+            return self._vacancy(row)
+
+    def finish_preview_attempt(
+        self,
+        vacancy: Vacancy,
+        *,
+        succeeded: bool,
+        include_actions: bool,
+        now: datetime,
+        retry_at: datetime,
+        max_attempts: int,
+    ) -> bool:
+        status = VacancyStatus.DISCOVERED
+        retry = not succeeded and vacancy.preview_attempts < max_attempts
+        if succeeded and include_actions:
+            status = VacancyStatus.PENDING_APPROVAL
+        elif not succeeded and not retry:
+            status = VacancyStatus.APPLY_FAILED
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE vacancies SET status = ?, approval_requested_at = ?, error_text = ?,
+                    preview_with_actions = CASE WHEN ? THEN preview_with_actions END,
+                    preview_retry_at = ?
+                WHERE id = ? AND status = ? AND preview_with_actions IS NOT NULL
+                    AND approval_revision = ?
+                """,
+                (
+                    status.value,
+                    _iso(now) if status is VacancyStatus.PENDING_APPROVAL else None,
+                    "" if succeeded else "telegram_error", retry, _iso(retry_at) if retry else None,
+                    vacancy.id, VacancyStatus.DISCOVERED.value, vacancy.approval_revision,
                 ),
             )
             return cursor.rowcount == 1
@@ -510,6 +684,8 @@ class Database:
         expected_user_id: int,
         now: datetime,
         ttl_minutes: int,
+        *,
+        approval_revision: int | None = None,
     ) -> str | None:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -520,6 +696,8 @@ class Database:
                 return None
             if telegram_user_id != expected_user_id:
                 return None
+            if approval_revision is not None and row["approval_revision"] != approval_revision:
+                return None
             if not row["cover_letter"].strip():
                 return None
             permit = secrets.token_urlsafe(32)
@@ -528,7 +706,7 @@ class Database:
                 """
                 UPDATE vacancies SET
                     status = ?, approved_at = ?, approval_expires_at = ?,
-                    approver_id = ?, permit_hash = ?
+                    approver_id = ?, permit_hash = ?, error_text = ''
                 WHERE id = ? AND status = ?
                 """,
                 (
@@ -599,6 +777,7 @@ class Database:
             if not secrets.compare_digest(row["permit_hash"] or "", supplied_hash):
                 return ClaimResult(False, "invalid_permit", vacancy)
             if self._reserved_today(connection, now) >= daily_limit:
+                self._return_to_pending(connection, job_id, "daily_limit")
                 return ClaimResult(False, "daily_limit", vacancy)
             cursor = connection.execute(
                 "UPDATE vacancies SET status = ?, applying_at = ? WHERE id = ? AND status = ? AND permit_hash = ?",
@@ -631,11 +810,18 @@ class Database:
             supplied_hash = hashlib.sha256(permit.encode()).hexdigest()
             cursor = connection.execute(
                 """
-                UPDATE vacancies SET status = ?, applied_at = ?, error_text = ?, permit_hash = NULL
+                UPDATE vacancies
+                SET status = CASE WHEN ? THEN ?
+                                  WHEN submit_attempted_at IS NOT NULL THEN ?
+                                  ELSE ? END,
+                    applied_at = ?, error_text = ?, permit_hash = NULL
                 WHERE id = ? AND status = ? AND permit_hash = ?
                 """,
                 (
-                    (VacancyStatus.APPLIED if success else VacancyStatus.APPLY_FAILED).value,
+                    success,
+                    VacancyStatus.APPLIED.value,
+                    VacancyStatus.SUBMISSION_UNKNOWN.value,
+                    VacancyStatus.APPLY_FAILED.value,
                     _iso(now) if success else None,
                     "" if success else error_text,
                     job_id,
@@ -662,6 +848,7 @@ class Database:
             if (
                 row is None
                 or row["status"] != VacancyStatus.APPLYING.value
+                or row["submit_attempted_at"] is not None
                 or not secrets.compare_digest(row["permit_hash"] or "", supplied_hash)
             ):
                 return False
@@ -677,11 +864,10 @@ class Database:
                 )
                 return False
             start, end = self._day_bounds(now)
-            this_row_reserved = any(
-                timestamp is not None and start <= timestamp < end
-                for timestamp in (row["applying_at"], row["submit_attempted_at"])
-            )
+            applying_at = row["applying_at"]
+            this_row_reserved = applying_at is not None and start <= applying_at < end
             if self._reserved_today(connection, now) - int(this_row_reserved) >= daily_limit:
+                self._return_to_pending(connection, job_id, "daily_limit")
                 return False
             cursor = connection.execute(
                 """
@@ -697,6 +883,57 @@ class Database:
                 ),
             )
             return cursor.rowcount == 1
+
+    @staticmethod
+    def _return_to_pending(
+        connection: sqlite3.Connection, job_id: str, reason: str, *,
+        invalidate_revision: bool = False,
+    ) -> None:
+        connection.execute(
+            """
+            UPDATE vacancies
+            SET status = ?, approved_at = NULL, applying_at = NULL,
+                approval_expires_at = NULL, approver_id = NULL, permit_hash = NULL,
+                error_text = ?, approval_revision = approval_revision + ?
+            WHERE id = ? AND submit_attempted_at IS NULL
+            """,
+            (VacancyStatus.PENDING_APPROVAL.value, reason, int(invalidate_revision), job_id),
+        )
+
+    def recover_interrupted_applications(self) -> list[Vacancy]:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            approved = VacancyStatus.APPROVED.value
+            applying = VacancyStatus.APPLYING.value
+            rows = connection.execute(
+                """
+                SELECT id FROM vacancies
+                WHERE status IN (?, ?) AND submit_attempted_at IS NULL
+                """,
+                (approved, applying),
+            ).fetchall()
+            for row in rows:
+                self._return_to_pending(
+                    connection, row["id"], "interrupted_before_submit", invalidate_revision=True
+                )
+
+            unknown = connection.execute(
+                """
+                UPDATE vacancies
+                SET status = ?, permit_hash = NULL,
+                    error_text = CASE WHEN error_text = '' THEN ? ELSE error_text END
+                WHERE status IN (?, ?, ?) AND submit_attempted_at IS NOT NULL
+                RETURNING *
+                """,
+                (
+                    VacancyStatus.SUBMISSION_UNKNOWN.value,
+                    "interrupted_after_submit_attempt",
+                    approved,
+                    applying,
+                    VacancyStatus.APPLY_FAILED.value,
+                ),
+            ).fetchall()
+            return [self._vacancy(row) for row in unknown]
 
     @staticmethod
     def _day_bounds(now: datetime) -> tuple[str, str]:
@@ -721,7 +958,7 @@ class Database:
                 SELECT COUNT(*) FROM vacancies
                 WHERE (status = ? AND applied_at >= ? AND applied_at < ?)
                    OR (status = ? AND applying_at >= ? AND applying_at < ?)
-                   OR (status IN (?, ?) AND submit_attempted_at >= ? AND submit_attempted_at < ?)
+                   OR (status IN (?, ?, ?) AND submit_attempted_at >= ? AND submit_attempted_at < ?)
                 """,
                 (
                     VacancyStatus.APPLIED.value,
@@ -731,6 +968,7 @@ class Database:
                     start,
                     end,
                     VacancyStatus.APPLYING.value,
+                    VacancyStatus.SUBMISSION_UNKNOWN.value,
                     VacancyStatus.APPLY_FAILED.value,
                     start,
                     end,
@@ -976,6 +1214,31 @@ class Database:
                 (message_id, chat_id, text_value),
             )
             return cursor.rowcount == 1
+
+    def clear_processed_message(self, message_id: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute("DELETE FROM chat_messages WHERE msg_id = ?", (message_id,))
+            return cursor.rowcount == 1
+
+    def unread_message_markers(self, conversation_id: str) -> dict[str, str] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT text FROM chat_messages WHERE msg_id = ?",
+                (f"hh-unread:{conversation_id}",),
+            ).fetchone()
+            return json.loads(row["text"]) if row is not None else None
+
+    def store_unread_message_markers(
+        self, conversation_id: str, markers: dict[str, str]
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO chat_messages (msg_id, chat_id, text) VALUES (?, ?, ?)
+                ON CONFLICT(msg_id) DO UPDATE SET text = excluded.text
+                """,
+                (f"hh-unread:{conversation_id}", conversation_id, json.dumps(markers)),
+            )
 
     @staticmethod
     def _mistral_key_row(row: sqlite3.Row) -> MistralKeyRow:

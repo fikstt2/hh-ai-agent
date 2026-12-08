@@ -12,7 +12,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--provider",
         required=True,
-        choices=("ollama", "mistral", "openai_compatible"),
+        choices=("mistral", "openai_compatible"),
     )
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument("--profile", type=Path)

@@ -260,6 +260,8 @@ def test_init_adds_company_columns_without_losing_existing_vacancy(tmp_path: Pat
     assert vacancy.company_url == ""
     assert vacancy.company_rating is None
     assert vacancy.company_reviews_count is None
+    assert vacancy.analysis_attempts == 0
+    assert vacancy.analysis_retry_at is None
     assert vacancy.employment_form == "unknown"
     assert vacancy.work_format == "unknown"
     assert vacancy.fit_summary == ""
@@ -401,7 +403,7 @@ def test_daily_limit_uses_persisted_applied_rows(tmp_path: Path) -> None:
 
     assert reopened.applied_today(NOW + timedelta(minutes=4)) == 1
     assert not second_claim.allowed
-    assert reopened.get("job-2").status is VacancyStatus.APPROVED
+    assert reopened.get("job-2").status is VacancyStatus.PENDING_APPROVAL
 
 
 def test_daily_limit_atomically_counts_in_progress_claims(tmp_path: Path) -> None:
@@ -414,7 +416,7 @@ def test_daily_limit_atomically_counts_in_progress_claims(tmp_path: Path) -> Non
 
     assert not second_claim.allowed
     assert second_claim.reason == "daily_limit"
-    assert database.get("job-2").status is VacancyStatus.APPROVED
+    assert database.get("job-2").status is VacancyStatus.PENDING_APPROVAL
 
 
 def test_only_the_claimant_permit_can_complete_application(tmp_path: Path) -> None:
@@ -447,6 +449,7 @@ def test_failed_final_submit_attempt_keeps_daily_reservation(tmp_path: Path) -> 
         error_text="success signal missing",
     )
 
+    assert database.get("job-1").status.value == "submission_unknown"
     assert not claim(database, "job-2", second_token, daily_limit=1).allowed
 
 
@@ -479,3 +482,129 @@ def test_legacy_applied_jobs_is_preserved_and_not_imported(tmp_path: Path) -> No
     assert database.applied_today(NOW) == 0
     with sqlite3.connect(path) as connection:
         assert connection.execute("SELECT title FROM applied_jobs").fetchone()[0] == "Rejected in old version"
+
+
+def test_stale_approval_revision_is_rejected_atomically(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    discover(database)
+    old_revision = database.get("job-1").approval_revision
+    assert database.update_pending_cover_letter("job-1", "New letter")
+
+    assert database.approve("job-1", 42, 42, NOW, 30, approval_revision=old_revision) is None
+    current = database.get("job-1")
+    assert current.status is VacancyStatus.PENDING_APPROVAL
+    assert database.approve("job-1", 42, 42, NOW, 30, approval_revision=current.approval_revision)
+
+
+def test_startup_recovers_interrupted_application_by_submit_attempt(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    unclaimed = approve(database, "unclaimed")
+    unclaimed_revision = database.get("unclaimed").approval_revision
+    before = approve(database, "before")
+    after = approve(database, "after")
+    assert claim(database, "before", before).allowed
+    assert claim(database, "after", after).allowed
+    assert database.mark_submit_attempt("after", after, now=NOW, daily_limit=5)
+
+    reopened = make_database(tmp_path)
+    assert [row.id for row in reopened.recover_interrupted_applications()] == ["after"]
+    assert reopened.get("before").status is VacancyStatus.PENDING_APPROVAL
+    recovered = reopened.get("unclaimed")
+    assert recovered.status is VacancyStatus.PENDING_APPROVAL
+    assert recovered.approved_at is None and recovered.approver_id is None
+    assert recovered.approval_expires_at is None
+    assert not claim(reopened, "unclaimed", unclaimed).allowed
+    assert reopened.approve(
+        "unclaimed", 42, 42, NOW, 30, approval_revision=unclaimed_revision
+    ) is None
+    assert reopened.get("after").status.value == "submission_unknown"
+    assert not claim(reopened, "before", before).allowed
+    assert reopened.approve("after", 42, 42, NOW, 30) is None
+    assert reopened.recover_interrupted_applications() == []
+
+
+def test_processing_failure_requeues_pending_card_then_stops_at_limit(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    discover(database)
+    retry_at = NOW + timedelta(minutes=5)
+
+    assert database.record_processing_failure("job-1", reason="transport", retry_at=retry_at, attempts=1)
+    assert database.unprocessed_discovered(now=NOW) == []
+    retry = database.unprocessed_discovered(now=retry_at)[0]
+    assert retry.analysis_attempts == 1
+    assert retry.llm_decision is None
+    assert retry.status is VacancyStatus.DISCOVERED
+    assert database.record_processing_failure("job-1", reason="transport", retry_at=None, attempts=2)
+    assert database.get("job-1").status is VacancyStatus.APPLY_FAILED
+    assert not database.record_processing_failure("job-1", reason="transport", retry_at=retry_at, attempts=3)
+
+
+def test_refresh_updates_only_discovered_vacancy_details(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    discover(database, "pending")
+    discover(database, "retry", letter="")
+    details = dict(company="Updated", company_url="https://example.com/company",
+                   description_hash="new", employment_form="PART", work_format="REMOTE")
+
+    assert database.refresh_discovered_details("retry", **details)
+    assert not database.refresh_discovered_details("pending", **details)
+    assert database.get("retry").work_format == "REMOTE"
+    assert database.get("pending").company == "Example"
+
+
+def test_clearing_processed_message_releases_only_requested_marker(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    assert database.add_processed_message("one", "chat", "text")
+    assert database.add_processed_message("two", "chat", "text")
+
+    assert database.clear_processed_message("one")
+    assert not database.is_message_processed("one")
+    assert database.is_message_processed("two")
+
+
+def test_old_status_constraint_migrates_without_losing_inflight_attempt(tmp_path: Path) -> None:
+    path = tmp_path / "agent.db"
+    database = make_database(tmp_path)
+    token = approve(database)
+    assert claim(database, "job-1", token).allowed
+    assert database.mark_submit_attempt("job-1", token, now=NOW, daily_limit=5)
+    with sqlite3.connect(path) as connection:
+        schema = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'vacancies'"
+        ).fetchone()[0]
+        connection.execute("ALTER TABLE vacancies RENAME TO current_vacancies")
+        connection.execute(schema.replace(", 'submission_unknown'", ""))
+        connection.execute("INSERT INTO vacancies SELECT * FROM current_vacancies")
+        connection.execute("DROP TABLE current_vacancies")
+        connection.execute("ALTER TABLE vacancies DROP COLUMN approval_revision")
+
+    database.init()
+    recovered, = database.recover_interrupted_applications()
+
+    assert recovered.status is VacancyStatus.SUBMISSION_UNKNOWN
+    assert recovered.id == "job-1"
+    assert recovered.cover_letter == "Letter"
+    assert recovered.submit_attempted_at == NOW.isoformat()
+    assert recovered.approval_revision == 0
+    database.init()
+
+
+def test_quota_at_submit_recheck_releases_old_day_claim(tmp_path: Path) -> None:
+    database = make_database(tmp_path)
+    first_token = approve(database, "job-1")
+    second_token = approve(database, "job-2")
+    tonight = NOW.replace(hour=23, minute=55)
+    tomorrow = tonight + timedelta(minutes=6)
+    with sqlite3.connect(database.path) as connection:
+        connection.execute(
+            "UPDATE vacancies SET approval_expires_at = ?",
+            ((tomorrow + timedelta(minutes=15)).isoformat(),),
+        )
+    assert claim(database, "job-1", first_token, now=tonight, daily_limit=1).allowed
+    assert claim(database, "job-2", second_token, now=tomorrow, daily_limit=1).allowed
+    assert database.mark_submit_attempt("job-2", second_token, now=tomorrow, daily_limit=1)
+
+    assert not database.mark_submit_attempt("job-1", first_token, now=tomorrow, daily_limit=1)
+    assert database.get("job-1").status is VacancyStatus.PENDING_APPROVAL
+    assert database.get("job-1").submit_attempted_at is None
+    assert not claim(database, "job-1", first_token, now=tomorrow, daily_limit=1).allowed

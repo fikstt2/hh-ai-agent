@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from cryptography.fernet import Fernet
 
 from config import ConfigError, load_settings
 
@@ -9,8 +10,9 @@ from config import ConfigError, load_settings
 VALID_ENV = {
     "TG_BOT_TOKEN": "test-token",
     "TG_USER_ID": "123456",
-    "OLLAMA_URL": "http://localhost:11434/api/generate",
-    "OLLAMA_MODEL": "llama3",
+    "LLM_PROVIDER": "mistral",
+    "LLM_MODEL": "mistral-small-latest",
+    "MISTRAL_KEYS_MASTER_KEY": Fernet.generate_key().decode(),
     "ENABLE_REAL_APPLY": "false",
     "BROWSER_HEADLESS": "false",
     "CHECK_INTERVAL_MINUTES": "30",
@@ -95,7 +97,8 @@ def test_explicit_environment_does_not_inherit_local_dotenv(tmp_path: Path) -> N
         environ=VALID_ENV,
     )
 
-    assert settings.llm.provider == "ollama"
+    assert settings.llm.provider == "mistral"
+    assert settings.llm.mistral_api_key == ""
 
 
 @pytest.mark.parametrize(

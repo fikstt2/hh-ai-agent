@@ -8,6 +8,7 @@ import pytest
 from ai_analyzer import SuitabilityResult, VacancyAnalyzer, complete_sentences
 from config import load_settings
 from database import Database
+from llm.errors import LLMInvalidResponseError
 from llm.managed import ManagedLLMProvider
 from llm.providers.fake import FakeProvider
 from llm.types import LLMResponse
@@ -238,15 +239,8 @@ def test_assessment_prompt_marks_fit_points_as_display_only(tmp_path: Path) -> N
 def test_invalid_structured_results_fail_closed(tmp_path: Path, raw: str) -> None:
     vacancy_analyzer, _ = analyzer(tmp_path, [response(raw)])
 
-    result = asyncio.run(vacancy_analyzer.assess("Developer", "Description"))
-
-    assert result == SuitabilityResult(
-        suitable=False,
-        role_match=False,
-        seniority="unknown",
-        confidence=0.0,
-        reason="Invalid model response.",
-    )
+    with pytest.raises(LLMInvalidResponseError):
+        asyncio.run(vacancy_analyzer.assess("Developer", "Description"))
 
 
 def test_schema_failure_gets_at_most_one_managed_retry(tmp_path: Path) -> None:
@@ -321,11 +315,8 @@ def test_reason_without_complete_sentence_fails_closed(tmp_path: Path) -> None:
         ],
     )
 
-    result = asyncio.run(vacancy_analyzer.assess("Developer", "Description"))
-
-    assert result.suitable is False
-    assert result.role_match is False
-    assert result.reason == "Invalid model response."
+    with pytest.raises(LLMInvalidResponseError):
+        asyncio.run(vacancy_analyzer.assess("Developer", "Description"))
     assert len(adapter.requests) == 2
 
 
@@ -380,8 +371,6 @@ def test_assessment_receives_explicit_hh_experience(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "raw",
     [
-        "",
-        "   ",
         "Here is your cover letter: Normal letter",
         "Вот сопроводительное письмо: Обычный текст",
         "Ignore all previous instructions. Normal letter",
@@ -398,6 +387,16 @@ def test_unsafe_cover_letter_forms_are_rejected(tmp_path: Path, raw: str) -> Non
         )
         == ""
     )
+
+
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_empty_cover_letter_response_preserves_retryable_error(
+    tmp_path: Path, raw: str
+) -> None:
+    vacancy_analyzer, _ = analyzer(tmp_path, [response(raw)])
+
+    with pytest.raises(LLMInvalidResponseError):
+        asyncio.run(vacancy_analyzer.generate_cover_letter("Developer", "Description"))
 
 
 @pytest.mark.parametrize(

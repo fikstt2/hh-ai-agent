@@ -21,17 +21,21 @@ class NeverPageContext:
 
 
 class FakeLocator:
-    def __init__(self, visible: bool = True, clicks: list[str] | None = None, name: str = ""):
+    def __init__(self, visible: bool = True, clicks: list[str] | None = None, name: str = "", *, on_click=None, read_text=None):
         self.visible = visible
         self.clicks = clicks
         self.name = name
         self.first = self
         self.filled = ""
+        self.on_click = on_click
+        self.read_text = read_text
 
     async def is_visible(self) -> bool:
         return self.visible
 
     async def click(self) -> None:
+        if self.on_click is not None:
+            self.on_click()
         if self.clicks is not None:
             self.clicks.append(self.name)
 
@@ -41,6 +45,12 @@ class FakeLocator:
 
     async def fill(self, value: str) -> None:
         self.filled = value
+
+    async def inner_text(self, **kwargs) -> str:
+        return self.read_text() if self.read_text is not None else ""
+
+    async def get_attribute(self, name: str, **kwargs) -> str | None:
+        return None
 
     async def count(self) -> int:
         return int(self.visible)
@@ -57,12 +67,19 @@ class FakeApplicationPage:
         employer_questions: bool = False,
         cover_letter_visible: bool = True,
         response_still_available: bool = False,
+        resume_available: bool = True,
+        resume_selection_works: bool = True,
+        resume_changes_after_letter: bool = False,
     ):
         self.fail_navigation = fail_navigation
         self.success_visible = success_visible
         self.employer_questions = employer_questions
         self.cover_letter_visible = cover_letter_visible
         self.response_still_available = response_still_available
+        self.resume_available = resume_available
+        self.resume_selection_works = resume_selection_works
+        self.resume_changes_after_letter = resume_changes_after_letter
+        self.selected_resume = "Other resume"
         self.clicks: list[str] = []
         self.selectors: list[str] = []
         self.closed = False
@@ -79,21 +96,35 @@ class FakeApplicationPage:
             return FakeLocator(self.employer_questions)
         if "vacancy-response-success" in selector:
             return FakeLocator(self.success_visible)
+        if "vacancy-response-link-view-topic" in selector:
+            return FakeLocator("final_submit" in self.clicks and not self.response_still_available)
         if "vacancy-response-link" in selector:
             submitted = "final_submit" in self.clicks
             visible = not submitted or self.response_still_available
             return FakeLocator(visible, self.clicks, "open_response")
         if "resume-select" in selector:
-            return FakeLocator(False)
+            return FakeLocator(True, read_text=lambda: self.selected_resume)
         if "letter-toggle" in selector or "сопроводительное" in selector:
             return FakeLocator(False)
         if selector in {"textarea", 'textarea:not([name^="task_"])'}:
-            return FakeLocator(self.cover_letter_visible)
+            class LetterField(FakeLocator):
+                async def fill(locator, value: str) -> None:
+                    await super().fill(value)
+                    if self.resume_changes_after_letter:
+                        self.selected_resume = "Other resume"
+
+            return LetterField(self.cover_letter_visible)
         if "vacancy-response-submit" in selector:
             return FakeLocator(True, self.clicks, "final_submit")
         return FakeLocator(False)
 
     def get_by_text(self, text: str, *, exact: bool) -> FakeLocator:
+        if text == "Python developer" and exact:
+            def select_resume():
+                if self.resume_selection_works:
+                    self.selected_resume = text
+
+            return FakeLocator(self.resume_available, on_click=select_resume)
         return FakeLocator(
             text == "Отклик отправлен" and self.success_visible
         )
@@ -350,7 +381,7 @@ def test_missing_explicit_success_signal_fails_closed(tmp_path: Path) -> None:
 
     assert not sent
     assert page.clicks == ["open_response", "final_submit"]
-    assert database.get("job-1").status is VacancyStatus.APPLY_FAILED
+    assert database.get("job-1").status.value == "submission_unknown"
 
 
 def test_employer_questionnaire_blocks_submit(tmp_path: Path) -> None:
@@ -471,7 +502,7 @@ def test_success_marker_without_hh_confirmation_fails_closed(tmp_path: Path) -> 
 
     assert not sent
     assert page.clicks == ["open_response", "final_submit"]
-    assert database.get("job-1").status is VacancyStatus.APPLY_FAILED
+    assert database.get("job-1").status.value == "submission_unknown"
 
 
 def test_permission_is_rechecked_for_expiry_immediately_before_submit(
@@ -525,3 +556,70 @@ def test_action_delay_never_drops_below_configured_minimum(tmp_path: Path) -> No
 
     assert len(delays) == 1
     assert delays[0] >= app_settings.min_seconds_between_actions
+
+
+@pytest.mark.parametrize(
+    "page_options",
+    [
+        {"resume_available": False},
+        {"resume_selection_works": False},
+        {"resume_changes_after_letter": True},
+    ],
+)
+def test_unverified_configured_resume_prompts_manual_selection(
+    tmp_path: Path, page_options: dict
+) -> None:
+    app_settings = settings(
+        tmp_path, APP_MODE="approval", ENABLE_REAL_APPLY="true", TG_USER_ID="42"
+    )
+    database = Database(app_settings.database_path)
+    database.init()
+    pending(database)
+    page = FakeApplicationPage(**page_options)
+    client = HHClient(
+        FakeApplicationContext(page),
+        app_settings,
+        database,
+        ApprovalGuard(app_settings, database, now_factory=lambda: NOW),
+        sleep=no_sleep,
+        now_factory=lambda: NOW,
+    )
+    service = ApprovalService(app_settings, database, client, now_factory=lambda: NOW)
+
+    result = asyncio.run(service.approve_and_apply("job-1", 42))
+
+    assert not result.ok
+    assert "настроенное резюме" in result.message
+    assert "https://example.com/vacancy/job-1" in result.message
+    assert page.clicks == ["open_response"]
+    vacancy = database.get("job-1")
+    assert vacancy.status is VacancyStatus.APPLY_FAILED
+    assert vacancy.submit_attempted_at is None
+
+
+def test_ambiguous_application_prompts_manual_verification(tmp_path: Path) -> None:
+    app_settings = settings(
+        tmp_path, APP_MODE="approval", ENABLE_REAL_APPLY="true", TG_USER_ID="42"
+    )
+    database = Database(app_settings.database_path)
+    database.init()
+    pending(database)
+    page = FakeApplicationPage(success_visible=False)
+    client = HHClient(
+        FakeApplicationContext(page),
+        app_settings,
+        database,
+        ApprovalGuard(app_settings, database, now_factory=lambda: NOW),
+        sleep=no_sleep,
+        now_factory=lambda: NOW,
+    )
+    service = ApprovalService(app_settings, database, client, now_factory=lambda: NOW)
+
+    result = asyncio.run(service.approve_and_apply("job-1", 42))
+    repeated = asyncio.run(service.approve_and_apply("job-1", 42))
+
+    assert not result.ok and not repeated.ok
+    assert "Проверьте вручную" in result.message
+    assert "https://example.com/vacancy/job-1" in result.message
+    assert page.clicks.count("final_submit") == 1
+    assert database.get("job-1").status is VacancyStatus.SUBMISSION_UNKNOWN

@@ -72,7 +72,6 @@ class LLMSettings:
     temperature: float
     max_output_tokens: int
     max_requests_per_day: int
-    ollama_url: str
     mistral_api_key: str
     mistral_keys_master_key: str
     mistral_base_url: str
@@ -111,15 +110,6 @@ class Settings:
     circuit_breaker_unknown_ratio: float
     circuit_breaker_page_errors: int
     profile: Profile
-
-    @property
-    def ollama_url(self) -> str:
-        return self.llm.ollama_url
-
-    @property
-    def ollama_model(self) -> str:
-        return self.llm.model
-
 
 def _path(value: str) -> Path:
     path = Path(value).expanduser()
@@ -214,13 +204,18 @@ def load_settings(
             return 1.0
         return parsed
 
-    def is_loopback(hostname: str | None) -> bool:
+    def is_local_address(hostname: str | None) -> bool:
         if not hostname:
             return False
-        if hostname.lower() == "localhost":
+        normalized = hostname.lower().rstrip(".")
+        if (
+            normalized == "localhost"
+            or normalized.endswith((".localhost", ".local"))
+            or "." not in normalized
+        ):
             return True
         try:
-            return ipaddress.ip_address(hostname).is_loopback
+            return not ipaddress.ip_address(normalized).is_global
         except ValueError:
             return False
 
@@ -231,8 +226,6 @@ def load_settings(
             return
         if https_only and parsed.scheme != "https":
             errors.append(f"{key} must use HTTPS")
-        elif parsed.scheme == "http" and not is_loopback(parsed.hostname):
-            errors.append(f"{key} must use HTTPS for non-loopback hosts")
 
     def valid_fernet_key(value: str) -> bool:
         try:
@@ -248,17 +241,14 @@ def load_settings(
     if browser_backend not in {"cloakbrowser", "playwright"}:
         errors.append("BROWSER_BACKEND must be cloakbrowser or playwright")
 
-    llm_provider = values.get("LLM_PROVIDER", "ollama").strip().lower()
-    if llm_provider not in {"ollama", "mistral", "openai_compatible"}:
-        errors.append("LLM_PROVIDER must be ollama, mistral or openai_compatible")
+    llm_provider = values.get("LLM_PROVIDER", "mistral").strip().lower()
+    if llm_provider == "ollama":
+        errors.append("local LLM providers are disabled")
+    elif llm_provider not in {"mistral", "openai_compatible"}:
+        errors.append("LLM_PROVIDER must be mistral or openai_compatible")
     llm_model = values.get("LLM_MODEL", "").strip()
-    if not llm_model and llm_provider == "ollama":
-        llm_model = values.get("OLLAMA_MODEL", "llama3").strip()
     if not llm_model:
         errors.append("LLM_MODEL is required")
-    ollama_url = values.get(
-        "OLLAMA_URL", "http://localhost:11434/api/generate"
-    ).strip()
     mistral_api_key = values.get("MISTRAL_API_KEY", "").strip()
     mistral_keys_master_key = values.get("MISTRAL_KEYS_MASTER_KEY", "").strip()
     mistral_base_url = values.get("MISTRAL_BASE_URL", "").strip()
@@ -277,9 +267,7 @@ def load_settings(
     ):
         if key and not model:
             errors.append(f"{model_name} is required when its API key is configured")
-    if llm_provider == "ollama":
-        validate_endpoint("OLLAMA_URL", ollama_url)
-    elif llm_provider == "mistral":
+    if llm_provider == "mistral":
         if not mistral_keys_master_key:
             errors.append("MISTRAL_KEYS_MASTER_KEY is required")
         elif not valid_fernet_key(mistral_keys_master_key):
@@ -290,7 +278,13 @@ def load_settings(
         if not compatible_base_url:
             errors.append("OPENAI_COMPATIBLE_BASE_URL is required")
         else:
-            validate_endpoint("OPENAI_COMPATIBLE_BASE_URL", compatible_base_url)
+            validate_endpoint(
+                "OPENAI_COMPATIBLE_BASE_URL", compatible_base_url, https_only=True
+            )
+            if is_local_address(urlparse(compatible_base_url).hostname):
+                errors.append(
+                    "OPENAI_COMPATIBLE_BASE_URL must not use a local address"
+                )
         if not compatible_api_key:
             errors.append("OPENAI_COMPATIBLE_API_KEY is required")
 
@@ -409,7 +403,6 @@ def load_settings(
             temperature=number("LLM_TEMPERATURE", "0"),
             max_output_tokens=positive_integer("LLM_MAX_OUTPUT_TOKENS", "1200"),
             max_requests_per_day=positive_integer("LLM_MAX_REQUESTS_PER_DAY", "100"),
-            ollama_url=ollama_url,
             mistral_api_key=mistral_api_key,
             mistral_keys_master_key=mistral_keys_master_key,
             mistral_base_url=mistral_base_url,

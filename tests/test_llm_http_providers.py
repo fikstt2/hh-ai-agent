@@ -1,6 +1,8 @@
 import asyncio
+import ssl
 from typing import Any
 
+import aiohttp
 import pytest
 
 from llm.errors import (
@@ -12,7 +14,6 @@ from llm.errors import (
     LLMTransientError,
     error_for_http_status,
 )
-from llm.providers.ollama import OllamaProvider
 from llm.providers.openai_compatible import OpenAICompatibleProvider
 from llm.types import LLMRequest
 
@@ -67,48 +68,6 @@ def request(*, structured: bool = False) -> LLMRequest:
     )
 
 
-def test_ollama_uses_separate_system_prompt_and_schema_format() -> None:
-    session = FakeSession(
-        [
-            FakeResponse(
-                data={
-                    "response": '{"suitable": true}',
-                    "model": "chosen-model",
-                    "prompt_eval_count": 10,
-                    "eval_count": 4,
-                    "done_reason": "stop",
-                }
-            )
-        ]
-    )
-    provider = OllamaProvider("http://localhost:11434/api/generate", session=session)
-
-    result = asyncio.run(provider.complete(request(structured=True)))
-
-    url, call = session.calls[0]
-    assert url == "http://localhost:11434/api/generate"
-    assert call["json"] == {
-        "model": "chosen-model",
-        "system": "System boundary",
-        "prompt": "User JSON",
-        "stream": False,
-        "options": {"temperature": 0.2, "num_predict": 321},
-        "format": {"type": "object", "required": ["suitable"]},
-    }
-    assert call["timeout"].total == 7
-    assert result.input_tokens == 10
-    assert result.output_tokens == 4
-    assert result.finish_reason == "stop"
-
-
-def test_ollama_plain_text_omits_format() -> None:
-    session = FakeSession([FakeResponse(data={"response": "letter"})])
-    provider = OllamaProvider("http://localhost:11434/api/generate", session=session)
-
-    assert asyncio.run(provider.complete(request())).text == "letter"
-    assert "format" not in session.calls[0][1]["json"]
-
-
 def test_openai_compatible_posts_only_to_chat_completions() -> None:
     session = FakeSession(
         [
@@ -157,7 +116,7 @@ def test_openai_compatible_can_disable_best_effort_json_mode() -> None:
         [FakeResponse(data={"choices": [{"message": {"content": "{}"}}]})]
     )
     provider = OpenAICompatibleProvider(
-        "http://localhost:8000/v1", "key", json_mode=False, session=session
+        "https://provider.example/v1", "key", json_mode=False, session=session
     )
 
     asyncio.run(provider.complete(request(structured=True)))
@@ -195,18 +154,13 @@ def test_http_400_means_model_unavailable() -> None:
         (500, LLMTransientError),
     ],
 )
-@pytest.mark.parametrize("provider_kind", ["ollama", "compatible"])
 def test_http_statuses_are_normalized_without_response_content_or_key(
-    status: int, expected: type[Exception], provider_kind: str
+    status: int, expected: type[Exception]
 ) -> None:
     secret = "secret-response-or-key"
     session = FakeSession([FakeResponse(status=status, data={"error": secret})])
-    provider = (
-        OllamaProvider("http://localhost:11434/api/generate", session=session)
-        if provider_kind == "ollama"
-        else OpenAICompatibleProvider(
-            "https://provider.example/v1", secret, json_mode=True, session=session
-        )
+    provider = OpenAICompatibleProvider(
+        "https://provider.example/v1", secret, json_mode=True, session=session
     )
 
     with pytest.raises(expected) as raised:
@@ -215,28 +169,52 @@ def test_http_statuses_are_normalized_without_response_content_or_key(
     assert secret not in str(raised.value)
 
 
-@pytest.mark.parametrize(
-    "provider",
-    [
-        lambda session: OllamaProvider("http://localhost:11434/api/generate", session=session),
-        lambda session: OpenAICompatibleProvider(
-            "https://provider.example/v1", "key", json_mode=True, session=session
-        ),
-    ],
-)
-def test_malformed_envelopes_are_rejected(provider: object) -> None:
+def test_malformed_envelopes_are_rejected() -> None:
     session = FakeSession([FakeResponse(data={"unexpected": "secret-body"})])
+    provider = OpenAICompatibleProvider(
+        "https://provider.example/v1", "key", json_mode=True, session=session
+    )
 
     with pytest.raises(LLMInvalidResponseError) as raised:
-        asyncio.run(provider(session).complete(request()))
+        asyncio.run(provider.complete(request()))
 
     assert "secret-body" not in str(raised.value)
 
 
 def test_injected_sessions_are_not_closed() -> None:
     session = FakeSession([])
-    provider = OllamaProvider("http://localhost:11434/api/generate", session=session)
+    provider = OpenAICompatibleProvider(
+        "https://provider.example/v1", "key", json_mode=True, session=session
+    )
 
     asyncio.run(provider.close())
 
     assert session.closed is False
+
+
+def test_default_session_uses_verified_tls_connector(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class StubSession:
+        async def close(self) -> None:
+            return None
+
+    def make_session(**kwargs: object) -> StubSession:
+        captured.update(kwargs)
+        return StubSession()
+
+    monkeypatch.setattr(aiohttp, "ClientSession", make_session)
+    provider = OpenAICompatibleProvider(
+        "https://provider.example/v1", "key", json_mode=True
+    )
+
+    async def create_session() -> None:
+        provider._get_session()
+
+    asyncio.run(create_session())
+
+    connector = captured["connector"]
+    assert isinstance(connector, aiohttp.TCPConnector)
+    assert connector._ssl.verify_mode is ssl.CERT_REQUIRED

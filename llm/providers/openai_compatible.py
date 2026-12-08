@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import ssl
 import time
 from typing import Any
 
 import aiohttp
+import certifi
 
 from llm.errors import (
     LLMError,
@@ -35,7 +37,10 @@ class OpenAICompatibleProvider:
 
     def _get_session(self) -> Any:
         if self._session is None:
-            self._session = aiohttp.ClientSession()
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+            self._session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(ssl=ssl_context)
+            )
         return self._session
 
     async def complete(self, request: LLMRequest) -> LLMResponse:

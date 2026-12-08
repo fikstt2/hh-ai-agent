@@ -23,6 +23,35 @@ def mistral_env(**overrides: str) -> dict[str, str]:
     }
 
 
+def test_ollama_provider_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="local LLM providers are disabled"):
+        load(tmp_path, LLM_PROVIDER="ollama", LLM_MODEL="llama3")
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost:8000/v1",
+        "http://127.0.0.1:8000/v1",
+        "http://[::1]:8000/v1",
+        "https://192.168.1.10/v1",
+        "https://10.0.0.10/v1",
+        "https://provider.local/v1",
+    ],
+)
+def test_openai_compatible_rejects_local_endpoints(
+    tmp_path: Path, base_url: str
+) -> None:
+    with pytest.raises(ConfigError, match="must not use a local address"):
+        load(
+            tmp_path,
+            LLM_PROVIDER="openai_compatible",
+            LLM_MODEL="custom-model",
+            OPENAI_COMPATIBLE_BASE_URL=base_url,
+            OPENAI_COMPATIBLE_API_KEY="custom-secret",
+        )
+
+
 def test_mistral_accepts_master_key_without_legacy_api_key(tmp_path: Path) -> None:
     settings = load(tmp_path, **mistral_env())
 
@@ -62,18 +91,16 @@ def test_mistral_rejects_missing_or_invalid_master_key(
         load(tmp_path, **mistral_env(MISTRAL_KEYS_MASTER_KEY=master_key))
 
 
-def test_llm_defaults_preserve_existing_ollama_configuration(tmp_path: Path) -> None:
+def test_llm_settings_use_remote_mistral_configuration(tmp_path: Path) -> None:
     settings = load(tmp_path)
 
-    assert settings.llm.provider == "ollama"
-    assert settings.llm.model == "llama3"
+    assert settings.llm.provider == "mistral"
+    assert settings.llm.model == "mistral-small-latest"
     assert settings.llm.timeout_seconds == 30
     assert settings.llm.max_retries == 1
     assert settings.llm.temperature == 0
     assert settings.llm.max_output_tokens == 1200
     assert settings.llm.max_requests_per_day == 100
-    assert settings.ollama_url == "http://localhost:11434/api/generate"
-    assert settings.ollama_model == "llama3"
 
 
 @pytest.mark.parametrize(
@@ -96,17 +123,13 @@ def test_llm_defaults_preserve_existing_ollama_configuration(tmp_path: Path) -> 
             "MISTRAL_BASE_URL must use HTTPS",
         ),
         (
-            {"OLLAMA_URL": "http://ollama.example.test/api/generate"},
-            "OLLAMA_URL must use HTTPS for non-loopback hosts",
-        ),
-        (
             {
                 "LLM_PROVIDER": "openai_compatible",
                 "LLM_MODEL": "custom",
                 "OPENAI_COMPATIBLE_API_KEY": "secret",
                 "OPENAI_COMPATIBLE_BASE_URL": "http://remote.example.test/v1",
             },
-            "OPENAI_COMPATIBLE_BASE_URL must use HTTPS for non-loopback hosts",
+            "OPENAI_COMPATIBLE_BASE_URL must use HTTPS",
         ),
         (
             {
@@ -120,7 +143,7 @@ def test_llm_defaults_preserve_existing_ollama_configuration(tmp_path: Path) -> 
         ({"LLM_TEMPERATURE": "nan"}, "LLM_TEMPERATURE must be between 0 and 2"),
         ({"LLM_TEMPERATURE": "2.1"}, "LLM_TEMPERATURE must be between 0 and 2"),
         (
-            {"LLM_MODEL": "", "OLLAMA_MODEL": ""},
+            {"LLM_MODEL": ""},
             "LLM_MODEL is required",
         ),
     ],
@@ -132,18 +155,8 @@ def test_invalid_provider_configuration_is_rejected(
         load(tmp_path, **overrides)
 
 
-@pytest.mark.parametrize(
-    "base_url",
-    [
-        "http://localhost:8000/v1",
-        "http://127.0.0.1:8000/v1",
-        "http://[::1]:8000/v1",
-        "https://provider.example.test/v1",
-    ],
-)
-def test_openai_compatible_accepts_https_or_loopback_http(
-    tmp_path: Path, base_url: str
-) -> None:
+def test_openai_compatible_accepts_remote_https_endpoint(tmp_path: Path) -> None:
+    base_url = "https://provider.example.test/v1"
     settings = load(
         tmp_path,
         LLM_PROVIDER="openai_compatible",

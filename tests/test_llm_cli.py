@@ -30,7 +30,7 @@ class CheckProvider:
 def write_env(tmp_path: Path, **overrides: str) -> Path:
     values = {
         **VALID_ENV,
-        "LLM_PROVIDER": "ollama",
+        "LLM_PROVIDER": "mistral",
         "LLM_MODEL": "test-model",
         "DATABASE_PATH": str(tmp_path / "agent.db"),
         **overrides,

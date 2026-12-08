@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
 import re
@@ -14,7 +15,10 @@ from typing import Any
 from urllib.parse import urlencode, urljoin, urlparse
 from uuid import uuid4
 
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
 from approval import (
+    MANUAL_CONFIGURED_RESUME,
     MANUAL_COVER_LETTER_FIELD,
     MANUAL_EMPLOYER_QUESTIONNAIRE,
     ApplicationPermission,
@@ -34,6 +38,42 @@ class PageState(str, Enum):
     VACANCY_REMOVED = "vacancy_removed"
     PAGE_STRUCTURE_CHANGED = "page_structure_changed"
     NETWORK_ERROR = "network_error"
+
+
+VACANCY_DESCRIPTION_SELECTORS = (
+    '[data-qa="vacancy-description"]',
+    '[data-qa="vacancy-view-description"]',
+    '.vacancy-description',
+)
+CAPTCHA_SELECTORS = ('form[action*="captcha"]', '[data-qa="captcha"]')
+ACCESS_DENIED_SELECTORS = ('[data-qa="access-denied"]',)
+VACANCY_PAGE_MARKERS = (
+    (PageState.CAPTCHA_DETECTED, CAPTCHA_SELECTORS),
+    (PageState.ACCESS_DENIED, ACCESS_DENIED_SELECTORS),
+    (PageState.VACANCY_REMOVED, (
+        '[data-qa="vacancy-removed"]',
+        '[data-qa="vacancy-archived"]',
+        'h1:has-text("Вакансия в архиве")',
+        'h1:has-text("Вакансия закрыта")',
+    )),
+    (PageState.VACANCY_LOADED, VACANCY_DESCRIPTION_SELECTORS),
+)
+SESSION_MARKERS = (
+    '[data-qa="mainmenu_applicantProfile"]',
+    '[data-qa="mainmenu_profile"]',
+    '[data-qa*="resume-title"]',
+)
+SEARCH_RESULT_SELECTOR = 'a[data-qa="serp-item__title"]'
+SEARCH_EMPTY_SELECTORS = (
+    '[data-qa="vacancy-serp__no-vacancies"]',
+    '[data-qa="vacancy-serp__no-results"]',
+    'h1:has-text("Ничего не найдено")',
+)
+SEARCH_STATUS_SELECTORS = (
+    *SEARCH_EMPTY_SELECTORS,
+    *CAPTCHA_SELECTORS,
+    *ACCESS_DENIED_SELECTORS,
+)
 
 
 @dataclass(frozen=True)
@@ -84,6 +124,55 @@ async def _visible_text(page: Any, *selectors: str) -> str:
     return ""
 
 
+async def _unread_message_markers(card: Any, badge: Any) -> dict[str, str]:
+    markers: dict[str, str] = {}
+    preview = card.locator(
+        '[data-qa="negotiations-item-message-preview"]:visible, '
+        '[data-qa="negotiations-item-last-message"]:visible'
+    ).first
+    latest_id = await card.get_attribute("data-latest-message-id", timeout=1_000)
+    if not latest_id:
+        latest_id = await card.get_attribute("data-last-message-id", timeout=1_000)
+    if await preview.is_visible():
+        if not latest_id:
+            latest_id = await preview.get_attribute("data-message-id", timeout=1_000)
+        text = " ".join((await preview.inner_text()).split())
+        if text:
+            markers["preview"] = hashlib.sha256(text.encode()).hexdigest()
+    if latest_id and latest_id.strip():
+        markers["message_id"] = latest_id.strip()
+    timestamp = card.locator(
+        'time[datetime]:visible, [data-qa="negotiations-item-message-time"]:visible, '
+        '[data-qa="negotiations-item-last-message-time"]:visible'
+    ).first
+    if await timestamp.is_visible():
+        value = await timestamp.get_attribute("datetime", timeout=1_000)
+        if not value:
+            value = await timestamp.get_attribute("data-timestamp", timeout=1_000)
+        if not value:
+            time_text = (await timestamp.inner_text()).strip()
+            if re.fullmatch(r"\d{1,2}:\d{2}", time_text):
+                value = time_text
+        if value and value.strip():
+            markers["timestamp"] = value.strip()
+    count = re.fullmatch(r"([0-9]{1,9})\+?", (await badge.inner_text()).strip())
+    if count:
+        markers["count"] = count[1]
+    return markers
+
+
+def _has_new_unread_message(previous: dict[str, str], current: dict[str, str]) -> bool:
+    if "message_id" in previous and "message_id" in current:
+        return previous["message_id"] != current["message_id"]
+    for marker in ("timestamp", "preview"):
+        if marker in previous and marker in current and previous[marker] != current[marker]:
+            return True
+    return (
+        "count" in previous and "count" in current
+        and int(current["count"]) > int(previous["count"])
+    )
+
+
 def _employment_form(text: str) -> str:
     normalized = text.lower()
     if "частич" in normalized or "part-time" in normalized:
@@ -126,19 +215,41 @@ def _company_url(vacancy_url: str, href: str | None) -> str:
     return f"https://hh.ru{parsed.path.rstrip('/')}"
 
 
+def _is_login_url(url: str) -> bool:
+    path = urlparse(url).path.rstrip("/")
+    return path in {"/account/login", "/login", "/auth"} or path.startswith(
+        ("/account/login/", "/auth/")
+    )
+
+
+async def _wait_for_page_markers(page: Any, selectors: tuple[str, ...]) -> None:
+    visible = ", ".join(f"{selector}:visible" for selector in selectors)
+    try:
+        await page.locator(visible).first.wait_for(state="visible", timeout=2000)
+    except PlaywrightTimeoutError:
+        pass
+
+
+async def _vacancy_page_state(page: Any) -> PageState | None:
+    for state, selectors in VACANCY_PAGE_MARKERS:
+        if state is PageState.ACCESS_DENIED and _is_login_url(page.url):
+            return state
+        for selector in selectors:
+            if await page.locator(selector).first.is_visible():
+                return state
+    return None
+
+
 async def classify_page(page: Any) -> PageState:
     try:
-        checks = (
-            (PageState.CAPTCHA_DETECTED, ('form[action*="captcha"]', '[data-qa="captcha"]')),
-            (PageState.ACCESS_DENIED, ('[data-qa="access-denied"]',)),
-            (PageState.VACANCY_REMOVED, ('[data-qa="vacancy-removed"]',)),
-            (PageState.VACANCY_LOADED, ('[data-qa="vacancy-description"]',)),
-        )
-        for state, selectors in checks:
-            for selector in selectors:
-                if await page.locator(selector).is_visible():
-                    return state
-        return PageState.PAGE_STRUCTURE_CHANGED
+        state = await _vacancy_page_state(page)
+        if state is None:
+            selectors = tuple(
+                selector for _, markers in VACANCY_PAGE_MARKERS for selector in markers
+            )
+            await _wait_for_page_markers(page, selectors)
+            state = await _vacancy_page_state(page)
+        return state or PageState.PAGE_STRUCTURE_CHANGED
     except Exception:
         return PageState.NETWORK_ERROR
 
@@ -168,18 +279,27 @@ class HHClient:
 
     async def ensure_login(self) -> bool:
         page = await self.context.new_page()
+
+        async def has_active_session() -> bool:
+            await page.goto(
+                "https://hh.ru/applicant/resumes",
+                wait_until="domcontentloaded",
+                timeout=90_000,
+            )
+            if _is_login_url(page.url):
+                return False
+            await _wait_for_page_markers(page, SESSION_MARKERS)
+            if _is_login_url(page.url):
+                return False
+            for selector in SESSION_MARKERS:
+                if await page.locator(selector).first.is_visible():
+                    return True
+            return False
+
         try:
             for attempt in range(1, 4):
                 try:
-                    await page.goto(
-                        "https://hh.ru/",
-                        wait_until="domcontentloaded",
-                        timeout=90_000,
-                    )
-                    login = page.locator(
-                        'a:has-text("Войти"), button:has-text("Войти")'
-                    ).first
-                    if not await login.is_visible():
+                    if await has_active_session():
                         return True
                     if self.settings.browser_headless:
                         logger.error("hh_login_required headless=true")
@@ -188,8 +308,7 @@ class HHClient:
                         input,
                         "Sign in to HH.ru in the opened browser, then press Enter here: ",
                     )
-                    await page.reload(wait_until="domcontentloaded")
-                    return not await login.is_visible()
+                    return await has_active_session()
                 except Exception as exc:
                     logger.warning(
                         "hh_login_check_failed attempt=%s error=%s", attempt, exc
@@ -206,11 +325,11 @@ class HHClient:
             await page.locator('[data-qa="vacancy-description"]').wait_for(
                 state="visible", timeout=20_000
             )
-            response_control = page.locator(
-                'a[data-qa="vacancy-response-link-top"], '
-                'button[data-qa="vacancy-response-link-top"]'
+            topic_control = page.locator(
+                '[data-qa="vacancy-response-link-view-topic"]'
             ).first
-            return await response_control.count() == 0
+            await topic_control.wait_for(state="visible", timeout=5_000)
+            return True
         except Exception as exc:
             logger.warning("application_confirmation_failed error=%s", exc)
             return False
@@ -224,6 +343,8 @@ class HHClient:
         results: list[VacancySummary] = []
         found_results = 0
         duplicates = 0
+        new_vacancies = 0
+        pending_repeats = 0
         seen_ids: set[str] = set()
         page = None
         try:
@@ -248,9 +369,19 @@ class HHClient:
                     wait_until="domcontentloaded",
                     timeout=30_000,
                 )
-                cards = await page.locator('a[data-qa="serp-item__title"]').all()
+                result_locator = page.locator(SEARCH_RESULT_SELECTOR)
+                if not await result_locator.first.is_visible():
+                    await _wait_for_page_markers(
+                        page, (SEARCH_RESULT_SELECTOR, *SEARCH_STATUS_SELECTORS)
+                    )
+                cards = await result_locator.all()
                 if not cards:
-                    break
+                    for selector in SEARCH_EMPTY_SELECTORS:
+                        if await page.locator(selector).first.is_visible():
+                            return VacancySearchResult(results, found_results, duplicates)
+                    return VacancySearchResult(
+                        results, found_results, duplicates, "search_results_unavailable"
+                    )
                 for card in cards:
                     href = await card.get_attribute("href")
                     title = (await card.inner_text()).strip()
@@ -269,15 +400,17 @@ class HHClient:
                         duplicates += 1
                         if (
                             existing.status is VacancyStatus.PENDING_APPROVAL
-                            and len(results) < self.settings.max_vacancies_per_query
+                            and pending_repeats < self.settings.max_vacancies_per_query
                         ):
                             results.append(
                                 VacancySummary(job_id, title, href, query, True)
                             )
+                            pending_repeats += 1
                         continue
-                    if len(results) < self.settings.max_vacancies_per_query:
+                    if new_vacancies < self.settings.max_vacancies_per_query:
                         results.append(VacancySummary(job_id, title, href, query))
-                if len(results) >= self.settings.max_vacancies_per_query:
+                        new_vacancies += 1
+                if new_vacancies >= self.settings.max_vacancies_per_query:
                     break
                 await self._delay()
             return VacancySearchResult(results, found_results, duplicates)
@@ -317,9 +450,7 @@ class HHClient:
                 if state is PageState.CAPTCHA_DETECTED:
                     logger.warning("captcha_detected job_id=%s", summary.id)
                 return VacancyDetails(summary, state)
-            description = (
-                await page.locator('[data-qa="vacancy-description"]').inner_text()
-            ).strip()
+            description = await _visible_text(page, *VACANCY_DESCRIPTION_SELECTORS)
             if not description:
                 return VacancyDetails(
                     summary,
@@ -485,14 +616,23 @@ class HHClient:
 
             resume_name = self.settings.profile.hh.resume_name
             resume_selector = page.locator(
-                '[data-qa*="resume-select"], [data-qa*="resume-selector"]'
-            ).first
-            if resume_name and await resume_selector.is_visible():
-                await resume_selector.click()
-                option = page.get_by_text(resume_name, exact=True).first
-                if not await option.is_visible():
-                    raise RuntimeError("configured resume was not found")
-                await option.click()
+                'button[data-qa*="resume-select"]:visible, '
+                '[role="combobox"][data-qa*="resume-select"]:visible, '
+                '[data-qa*="resume-select"] button[aria-haspopup]:visible'
+            )
+            if not resume_name:
+                raise RuntimeError(MANUAL_CONFIGURED_RESUME)
+            try:
+                await resume_selector.wait_for(state="visible", timeout=3_000)
+                if not await self._configured_resume_selected(resume_selector, resume_name):
+                    await resume_selector.click()
+                    option = page.get_by_text(resume_name, exact=True)
+                    await option.wait_for(state="visible", timeout=3_000)
+                    await option.click()
+                    if not await self._configured_resume_selected(resume_selector, resume_name):
+                        raise RuntimeError(MANUAL_CONFIGURED_RESUME)
+            except Exception as exc:
+                raise RuntimeError(MANUAL_CONFIGURED_RESUME) from exc
 
             if await page.locator('textarea[name^="task_"]').count() > 0:
                 raise RuntimeError(MANUAL_EMPLOYER_QUESTIONNAIRE)
@@ -518,6 +658,8 @@ class HHClient:
             ).first
             if not await submit_button.is_visible():
                 raise RuntimeError("final application button was not found")
+            if not await self._configured_resume_selected(resume_selector, resume_name):
+                raise RuntimeError(MANUAL_CONFIGURED_RESUME)
             if not self.database.mark_submit_attempt(
                 permission.job_id,
                 permission.permit,
@@ -579,6 +721,19 @@ class HHClient:
                         exc,
                     )
 
+    @staticmethod
+    async def _configured_resume_selected(control: Any, resume_name: str) -> bool:
+        try:
+            if not await control.is_visible():
+                return False
+            expanded = await control.get_attribute("aria-expanded", timeout=3_000)
+            if expanded not in (None, "false"):
+                return False
+            selected = await control.inner_text(timeout=3_000)
+            return " ".join(selected.split()) == " ".join(resume_name.split())
+        except Exception:
+            return False
+
     async def check_messages(
         self, notifier: Callable[[str], Awaitable[None]]
     ) -> None:
@@ -593,15 +748,37 @@ class HHClient:
             cards = await page.locator('div[data-qa="negotiations-item"]').all()
             for card in cards:
                 badge = card.locator('span[data-qa="negotiations-item-badge"]')
-                if not await badge.is_visible():
-                    continue
                 link = card.locator('a[data-qa="negotiations-item-vacancy-link"]')
                 href = await link.get_attribute("href")
+                if not href:
+                    continue
                 title = (await link.inner_text()).strip()
-                message_id = f"{href}:{title}"
-                if href and not self.database.is_message_processed(message_id):
-                    self.database.add_processed_message(message_id, href, title)
-                    await notifier(f"New unread HH message for: {title}\nhttps://hh.ru{href}")
+                legacy_message_id = f"{href}:{title}"
+                negotiation_id = await card.get_attribute("data-negotiation-id", timeout=1_000)
+                if not negotiation_id:
+                    negotiation_id = await card.get_attribute("data-topic-id", timeout=1_000)
+                conversation_id = negotiation_id or urlparse(href).path
+                if not await badge.is_visible():
+                    self.database.clear_processed_message(f"hh-unread:{conversation_id}")
+                    self.database.clear_processed_message(legacy_message_id)
+                    continue
+                markers = await _unread_message_markers(card, badge)
+                previous = self.database.unread_message_markers(conversation_id)
+                if previous is None:
+                    unseen = not self.database.is_message_processed(legacy_message_id)
+                else:
+                    unseen = _has_new_unread_message(previous, markers)
+                if unseen:
+                    url = urljoin("https://hh.ru", href)
+                    try:
+                        await notifier(f"New unread HH message for: {title}\n{url}")
+                    except Exception as exc:
+                        logger.warning("unread_message_notification_failed error_type=%s", type(exc).__name__)
+                        continue
+                elif previous is not None:
+                    markers = previous | markers
+                if markers != previous:
+                    self.database.store_unread_message_markers(conversation_id, markers)
         except Exception as exc:
             logger.error("message_check_failed error=%s", exc)
         finally:

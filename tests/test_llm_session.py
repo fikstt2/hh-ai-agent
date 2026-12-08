@@ -77,6 +77,12 @@ def response(provider, model, text="OK"):
     return LLMResponse(text=text, provider=provider, model=model)
 
 
+def test_healthcheck_allows_reasoning_model_to_reach_visible_content() -> None:
+    healthcheck = SessionLLMRouter._healthcheck_request("openai/gpt-oss-120b")
+
+    assert healthcheck.max_output_tokens == 64
+
+
 def test_start_rechecks_disabled_mistral_and_uses_recovered_key() -> None:
     mistral = FakeLLM(
         "mistral",

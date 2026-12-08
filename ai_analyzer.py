@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from config import Settings
 from llm.base import LLMProvider
-from llm.errors import LLMError
+from llm.errors import LLMError, LLMInvalidResponseError
 from llm.types import LLMRequest
 
 
@@ -218,7 +218,7 @@ class VacancyAnalyzer:
                 )
                 reason = complete_sentences(result.reason, REASON_MAX_LENGTH)
                 if not reason:
-                    return self._invalid_result()
+                    raise LLMInvalidResponseError()
                 return result.model_copy(update={"reason": reason})
             return result
         except LLMError as exc:
@@ -227,7 +227,7 @@ class VacancyAnalyzer:
                 self._provider_name(),
                 exc.category,
             )
-            return self._invalid_result()
+            raise
 
     async def generate_cover_letter(
         self, vacancy_title: str, vacancy_description: str
@@ -282,7 +282,7 @@ class VacancyAnalyzer:
                 self._provider_name(),
                 exc.category,
             )
-            return ""
+            raise
 
     def validate_manual_cover_letter(self, raw: str) -> str:
         letter = raw.strip()
@@ -379,16 +379,6 @@ class VacancyAnalyzer:
             for match in re.findall(r"(?:https?://|www\.)\S+", text)
         )
         return all(url.rstrip("/") in allowed_urls for url in urls)
-
-    @staticmethod
-    def _invalid_result() -> SuitabilityResult:
-        return SuitabilityResult(
-            suitable=False,
-            role_match=False,
-            seniority="unknown",
-            confidence=0.0,
-            reason="Invalid model response.",
-        )
 
     def _provider_name(self) -> str:
         adapter = getattr(self.provider, "adapter", self.provider)

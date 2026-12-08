@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Protocol
 
 from config import Settings
-from database import ClaimResult, Database
+from database import ClaimResult, Database, VacancyStatus
 
 
 logger = logging.getLogger(__name__)
@@ -16,7 +16,11 @@ MANUAL_EMPLOYER_QUESTIONNAIRE = "manual_application_required:employer_questionna
 MANUAL_COVER_LETTER_FIELD = (
     "manual_application_required:cover_letter_field_unavailable"
 )
+MANUAL_CONFIGURED_RESUME = "manual_application_required:configured_resume"
 MANUAL_APPLICATION_MESSAGES = {
+    MANUAL_CONFIGURED_RESUME: (
+        "Не удалось выбрать настроенное резюме. Проверьте список резюме в форме отклика."
+    ),
     MANUAL_EMPLOYER_QUESTIONNAIRE: (
         "Отклик не отправлен: HH.ru требует заполнить анкету "
         "работодателя вручную."
@@ -83,7 +87,7 @@ class ApprovalService:
         self.now_factory = now_factory or (lambda: datetime.now().astimezone())
 
     async def approve_and_apply(
-        self, job_id: str, telegram_user_id: int
+        self, job_id: str, telegram_user_id: int, *, approval_revision: int | None = None
     ) -> ApprovalResult:
         if telegram_user_id != self.settings.tg_user_id:
             logger.warning("application_blocked job_id=%s reason=wrong_user", job_id)
@@ -100,16 +104,31 @@ class ApprovalService:
             self.settings.tg_user_id,
             self.now_factory(),
             self.settings.approval_ttl_minutes,
+            approval_revision=approval_revision,
         )
         if permit is None:
             logger.warning("application_blocked job_id=%s reason=approval_invalid", job_id)
-            return ApprovalResult(False, "Approval is missing, expired, or already used")
+            return ApprovalResult(
+                False, "Подтверждение устарело. Проверьте письмо на обновлённой карточке."
+            )
         logger.info("approval_received job_id=%s", job_id)
         permission = ApplicationPermission(job_id, permit, telegram_user_id)
         sent = await self.sender.submit_application(permission)
         if sent:
             return ApprovalResult(True, "Application sent")
         vacancy = self.database.get(job_id)
+        if vacancy and vacancy.status is VacancyStatus.SUBMISSION_UNKNOWN:
+            return ApprovalResult(
+                False, f"Проверьте вручную, появился ли отклик на HH.ru.\n{vacancy.url}"
+            )
+        if (
+            vacancy
+            and vacancy.status is VacancyStatus.PENDING_APPROVAL
+            and vacancy.error_text == "daily_limit"
+        ):
+            return ApprovalResult(
+                False, "Дневной лимит откликов исчерпан. Вакансия ждёт подтверждения."
+            )
         reason = MANUAL_APPLICATION_MESSAGES.get(vacancy.error_text if vacancy else "")
         if reason and vacancy:
             return ApprovalResult(False, f"{reason}\nОткройте вакансию: {vacancy.url}")

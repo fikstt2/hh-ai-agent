@@ -620,7 +620,7 @@ def test_approval_preview_has_apply_and_skip_buttons(tmp_path: Path) -> None:
         "⏭ Пропустить",
     ]
     assert [button.style for button in buttons] == ["success", "danger"]
-    assert [button.callback_data for button in buttons] == ["apply:job-1", "skip:job-1"]
+    assert [button.callback_data for button in buttons] == ["apply:job-1:1", "skip:job-1"]
 
 
 def test_repeated_preview_is_marked_as_already_sent(tmp_path: Path) -> None:
@@ -646,7 +646,7 @@ def test_approval_preview_adds_edit_button_and_dry_run_has_no_actions(
 
     keyboard = approval_bot.rich_messages[0]["reply_markup"].inline_keyboard
     assert [button.callback_data for button in keyboard[0]] == [
-        "apply:job-1",
+        "apply:job-1:1",
         "skip:job-1",
     ]
     assert [button.callback_data for button in keyboard[1]] == ["edit:job-1"]
@@ -685,7 +685,7 @@ def test_edit_menu_back_and_invalid_callback_shape(tmp_path: Path) -> None:
     back = FakeCallback("back:job-1", message=edit.message)
     asyncio.run(telegram._callback_handler(back))
     assert keyboard_callbacks(edit.message) == [
-        "apply:job-1",
+        "apply:job-1:1",
         "skip:job-1",
         "edit:job-1",
     ]
@@ -779,7 +779,7 @@ def test_manual_session_expires_and_new_edit_replaces_it(tmp_path: Path) -> None
     assert database.get("job-1").cover_letter == "Hello <team>"
     assert late.answers == ["Время редактирования истекло."]
     assert keyboard_callbacks(source.message) == [
-        "apply:job-1",
+        "apply:job-1:1",
         "skip:job-1",
         "edit:job-1",
     ]
@@ -834,7 +834,7 @@ def test_cancel_command_restores_pending_source_card(tmp_path: Path) -> None:
 
     assert telegram._edit_session is None
     assert keyboard_callbacks(source.message) == [
-        "apply:job-1",
+        "apply:job-1:1",
         "skip:job-1",
         "edit:job-1",
     ]
@@ -855,7 +855,7 @@ def test_captcha_blocks_manual_start_and_cancels_manual_session(tmp_path: Path) 
         assert telegram._edit_session is None
         assert len(bot.photos) == 1
         assert keyboard_callbacks(source.message) == [
-            "apply:job-1",
+            "apply:job-1:1",
             "skip:job-1",
             "edit:job-1",
         ]
@@ -904,7 +904,7 @@ def test_captcha_photo_error_clears_future_and_allows_manual_editor(
 
     assert telegram._captcha_future is None
     assert keyboard_callbacks(source.message) == [
-        "apply:job-1",
+        "apply:job-1:1",
         "skip:job-1",
         "edit:job-1",
     ]
@@ -952,7 +952,7 @@ def test_rewrite_uses_latest_letter_and_saves_only_after_confirmation(
     assert telegram._edit_session is None
     assert "Переписанное письмо." in repr(source.message.edits[-1]["rich_message"])
     assert keyboard_callbacks(source.message) == [
-        "apply:job-1",
+        "apply:job-1:3",
         "skip:job-1",
         "edit:job-1",
     ]
@@ -987,7 +987,7 @@ def test_draft_save_rechecks_owner_vacancy_and_timeout(tmp_path: Path) -> None:
     assert wrong_vacancy.answers[-1]["show_alert"] is True
     assert expired.answers[-1]["show_alert"] is True
     assert keyboard_callbacks(source.message) == [
-        "apply:job-1",
+        "apply:job-1:1",
         "skip:job-1",
         "edit:job-1",
     ]
@@ -1018,7 +1018,7 @@ def test_stale_draft_cannot_save_newer_rewrite_and_restores_source(
     assert database.get("job-1").cover_letter == "Второй черновик."
     assert telegram._edit_session is None
     assert keyboard_callbacks(fresh_source.message) == [
-        "apply:job-1",
+        "apply:job-1:2",
         "skip:job-1",
         "edit:job-1",
     ]
@@ -1039,7 +1039,7 @@ def test_cancel_or_rewrite_error_leaves_source_letter_unchanged(tmp_path: Path) 
     asyncio.run(telegram._callback_handler(FakeCallback(f"cancel:{draft_id}:job-1")))
     assert database.get("job-1").cover_letter == "Hello <team>"
     assert keyboard_callbacks(source.message) == [
-        "apply:job-1",
+        "apply:job-1:1",
         "skip:job-1",
         "edit:job-1",
     ]
@@ -1098,7 +1098,7 @@ def test_cancel_during_delayed_rewrite_discards_late_result(tmp_path: Path) -> N
         assert database.get("job-1").cover_letter == "Hello <team>"
         assert bot.messages == []
         assert keyboard_callbacks(source.message) == [
-            "apply:job-1",
+            "apply:job-1:1",
             "skip:job-1",
             "edit:job-1",
         ]
@@ -1153,7 +1153,7 @@ def test_stale_back_for_other_vacancy_preserves_active_session(tmp_path: Path) -
     assert telegram._edit_session is not None
     assert telegram._edit_session.job_id == "job-2"
     assert keyboard_callbacks(stale_back.message) == [
-        "apply:job-1",
+        "apply:job-1:1",
         "skip:job-1",
         "edit:job-1",
     ]
@@ -1203,7 +1203,7 @@ def test_draft_preview_send_error_restores_source_card(tmp_path: Path) -> None:
     assert telegram._edit_session is None
     assert rewrite.answers[-1]["show_alert"] is True
     assert keyboard_callbacks(source.message) == [
-        "apply:job-1",
+        "apply:job-1:1",
         "skip:job-1",
         "edit:job-1",
     ]
@@ -1321,3 +1321,22 @@ def test_callback_answer_failure_does_not_hide_committed_skip(
     assert database.get("job-1").status is VacancyStatus.SKIPPED
     assert "Пропущено" in repr(callback.message.edits[0]["rich_message"])
     assert "telegram_callback_answer_failed" in caplog.text
+
+
+@pytest.mark.parametrize("callback_data", ["apply:job-1", "apply:job-1:1"])
+def test_old_apply_button_refreshes_card_without_submitting(
+    tmp_path: Path, callback_data: str
+) -> None:
+    telegram, database, _, _ = service(tmp_path, "approval")
+    telegram.approval_service = ApprovalService(
+        replace(telegram.settings, enable_real_apply=True), database, FakeSender()
+    )
+    add_preview_vacancy(database)
+    assert database.update_pending_cover_letter("job-1", "Актуальное письмо.")
+    callback = FakeCallback(callback_data)
+
+    asyncio.run(telegram._callback_handler(callback))
+
+    assert database.get("job-1").status is VacancyStatus.PENDING_APPROVAL
+    assert keyboard_callbacks(callback.message)[0] == "apply:job-1:2"
+    assert "Актуальное письмо." in repr(callback.message.edits[-1]["rich_message"])

@@ -69,29 +69,7 @@ python3 -m playwright install chromium
   он проверяется первым.
 - [ ] Локальные LLM запрещены конфигурацией проекта. Используйте только
   внешний API по HTTPS.
-- [ ] Установите Ollama с официальной страницы для macOS.
-- [ ] Откройте приложение Ollama.
-- [ ] Загрузите модель из `.env.example`:
-
-```bash
-ollama pull llama3
-```
-
-- [ ] Проверьте локальный API:
-
-```bash
-curl http://localhost:11434/api/tags
-```
-
-- [ ] Для Ollama оставьте:
-
-```ini
-LLM_PROVIDER=ollama
-LLM_MODEL=llama3
-OLLAMA_URL=http://localhost:11434/api/generate
-```
-
-- [ ] Либо для Mistral сгенерируйте master key:
+- [ ] Для Mistral сгенерируйте master key:
 
 ```bash
 python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
@@ -140,7 +118,7 @@ OPENCODE_MODEL=mimo-v2.5-free
 - [ ] Профиль кандидата и текст вакансии отправляются выбранному удалённому
   провайдеру; проверьте его privacy policy.
 
-- [ ] Либо для проверенного вами `/chat/completions` endpoint задайте:
+- [ ] Либо для проверенного вами удалённого `/chat/completions` endpoint задайте:
 
 ```ini
 LLM_PROVIDER=openai_compatible
@@ -338,8 +316,9 @@ python3 main.py --check-config
 - [ ] Проверьте `/pending`, `/stats` и `/diagnostics`.
 - [ ] Если circuit breaker поставил агент на паузу, сначала устраните указанную
   причину и только затем выполните `/resume`.
-- [ ] Если статус остался `applying`, сначала вручную проверьте HH.ru. Не
-  запускайте повторный отклик автоматически.
+- [ ] После перезапуска проверьте `/pending`. Прерванные до попытки отправки
+  отклики требуют нового подтверждения. При `submission_unknown` сначала
+  проверьте историю откликов на HH.ru вручную.
 - [ ] Для нового входа остановите приложение и сохраните старый профиль:
 
 ```bash

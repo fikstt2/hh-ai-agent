@@ -11,7 +11,6 @@ from database import Database
 from llm.errors import LLMConfigurationError, LLMNoAvailableKeysError
 from llm.factory import create_llm_provider
 from llm.mistral_keys import MistralKeyCipher, MistralKeyManager
-from llm.providers.ollama import OllamaProvider
 from llm.providers.openai_compatible import OpenAICompatibleProvider
 from llm.session import SessionLLMRouter
 from llm.types import LLMRequest
@@ -29,7 +28,6 @@ def configured(tmp_path: Path, **overrides: str):
 @pytest.mark.parametrize(
     ("overrides", "adapter_type"),
     [
-        ({}, OllamaProvider),
         (
             {
                 "LLM_PROVIDER": "openai_compatible",

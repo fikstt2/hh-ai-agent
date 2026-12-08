@@ -30,7 +30,7 @@ from aiogram.types import (
 
 from approval import ApprovalService
 from config import Settings
-from database import Database, Vacancy
+from database import Database, Vacancy, VacancyStatus
 from fit_summary import FIT_SUMMARY_FALLBACK
 from llm.errors import LLMError
 from llm.mistral_keys import MistralKeyCheckResult, MistralKeyManager, MistralKeyView
@@ -333,7 +333,14 @@ class TelegramService:
             await self._provider_switch_callback(callback, parts)
             return
         token = ""
-        if action in {"apply", "skip", "edit", "manual", "back"} and len(parts) == 2:
+        approval_revision = None
+        if (
+            action == "apply" and len(parts) == 3
+            and parts[2].isascii() and parts[2].isdecimal()
+        ):
+            job_id = parts[1]
+            approval_revision = int(parts[2])
+        elif action in {"apply", "skip", "edit", "manual", "back"} and len(parts) == 2:
             job_id = parts[1]
         elif action in {"rewrite", "save", "cancel"} and len(parts) == 3:
             token, job_id = parts[1:]
@@ -509,9 +516,16 @@ class TelegramService:
             await self._answer_callback(callback, "Возвращаю карточку.")
             return
         if action == "apply":
+            if approval_revision is None:
+                await self._answer_callback(
+                    callback, "Карточка устарела. Проверьте письмо перед откликом.", show_alert=True
+                )
+                if callback.message:
+                    await self._restore_pending_card(callback.message, job_id)
+                return
             await self._answer_callback(callback, "Отклик обрабатывается.")
             result = await self.approval_service.approve_and_apply(
-                job_id, callback.from_user.id
+                job_id, callback.from_user.id, approval_revision=approval_revision
             )
         else:
             result = self.approval_service.skip(job_id, callback.from_user.id)
@@ -520,6 +534,14 @@ class TelegramService:
             )
         if not result.ok:
             if action == "apply":
+                if callback.message:
+                    vacancy = self.database.get(job_id)
+                    if vacancy and vacancy.status is VacancyStatus.PENDING_APPROVAL:
+                        await self._edit_card(
+                            callback.message, vacancy, reply_markup=self._main_keyboard(vacancy)
+                        )
+                    elif vacancy and vacancy.status is VacancyStatus.SUBMISSION_UNKNOWN:
+                        await self._edit_card(callback.message, vacancy, "⚠️ Проверьте отклик вручную")
                 try:
                     await self.notify(result.message)
                 except TelegramAPIError:
@@ -808,7 +830,7 @@ class TelegramService:
                     InlineKeyboardButton(
                         text="✅ Откликнуться",
                         style="success",
-                        callback_data=f"apply:{vacancy.id}",
+                        callback_data=f"apply:{vacancy.id}:{vacancy.approval_revision}",
                     ),
                     InlineKeyboardButton(
                         text="⏭ Пропустить",

@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from approval import ApprovalGuard
 from config import load_settings
@@ -20,6 +21,28 @@ from tests.test_config import VALID_ENV, write_profile
 from vacancy_filter import title_rejection_reason, vacancy_rejection_reason
 
 
+@pytest.mark.parametrize(
+    ("title", "rejection"),
+    [
+        ("Junior Headless CMS Developer", None),
+        ("Middleware Developer", None),
+        ("Ahead", None),
+        ("Factory", None),
+        ("Contractor", None),
+        ("JUNIOR / Middle Developer", "middle"),
+        ("Head-of-Engineering", "head"),
+        ("CFO / CTO", "cto"),
+        ("Senior разработчик", "senior"),
+        ("Ассистент директора — Риелтор", "риелтор"),
+        ("Lead UX   Researcher", "lead"),
+        ("Junior UX   Researcher", "UX Researcher"),
+        ("Junior UX Researchership", None),
+    ],
+)
+def test_title_filter_matches_whole_words_and_phrases(title, rejection):
+    assert title_rejection_reason(title, ("Actor", "UX Researcher")) == rejection
+
+
 class FakeLocator:
     def __init__(self, visible: bool):
         self.visible = visible
@@ -27,6 +50,10 @@ class FakeLocator:
 
     async def is_visible(self) -> bool:
         return self.visible
+
+    async def wait_for(self, *, state: str, timeout: int) -> None:
+        if not self.visible:
+            raise PlaywrightTimeoutError("locator did not become visible")
 
     async def inner_text(self) -> str:
         return ""
@@ -36,6 +63,7 @@ class FakePage:
     def __init__(self, visible_selector: str = "", broken: bool = False):
         self.visible_selector = visible_selector
         self.broken = broken
+        self.url = ""
 
     def locator(self, selector: str) -> FakeLocator:
         if self.broken:
@@ -69,8 +97,9 @@ class SearchCard:
         return self.title
 
 
-class SearchLocator:
+class SearchLocator(FakeLocator):
     def __init__(self, cards: list[SearchCard]):
+        super().__init__(bool(cards))
         self.cards = cards
 
     async def all(self) -> list:
@@ -99,7 +128,7 @@ class TextLocator(FakeLocator):
     async def inner_text(self) -> str:
         return self.text
 
-    async def get_attribute(self, name: str) -> str | None:
+    async def get_attribute(self, name: str, **kwargs) -> str | None:
         return self.href if name == "href" else None
 
 
@@ -151,7 +180,7 @@ class FailingContext:
 
 class RetryLoginPage(FakePage):
     def __init__(self):
-        super().__init__()
+        super().__init__('[data-qa="mainmenu_applicantProfile"]')
         self.attempts = 0
 
     async def goto(self, url: str, **kwargs) -> None:
@@ -180,6 +209,8 @@ class CaptchaLocator:
 
 
 class CaptchaPage:
+    url = "https://hh.ru/vacancy/1"
+
     def __init__(self):
         self.actions: list[str] = []
         self.solution = ""
@@ -204,6 +235,7 @@ class CaptchaPage:
         ('form[action*="captcha"]', PageState.CAPTCHA_DETECTED),
         ('[data-qa="access-denied"]', PageState.ACCESS_DENIED),
         ('[data-qa="vacancy-removed"]', PageState.VACANCY_REMOVED),
+        ('[data-qa="vacancy-archived"]', PageState.VACANCY_REMOVED),
         ("", PageState.PAGE_STRUCTURE_CHANGED),
     ],
 )
@@ -213,6 +245,48 @@ def test_page_state_uses_explicit_signals(selector: str, expected: PageState) ->
 
 def test_page_state_reports_network_error() -> None:
     assert asyncio.run(classify_page(FakePage(broken=True))) is PageState.NETWORK_ERROR
+
+
+def test_login_redirect_is_recognized_from_path() -> None:
+    page = FakePage()
+    page.url = "https://hh.ru/account/login?backurl=%2Fvacancy%2F1"
+    assert asyncio.run(classify_page(page)) is PageState.ACCESS_DENIED
+
+
+def test_loading_vacancy_is_read_after_description_appears(tmp_path: Path) -> None:
+    class LoadingPage(VacancyPage):
+        loaded = False
+
+        def locator(self, selector: str):
+            if self.loaded:
+                return super().locator(selector)
+
+            page = self
+
+            class LoadingLocator(FakeLocator):
+                async def wait_for(self, *, state: str, timeout: int) -> None:
+                    if '[data-qa="vacancy-description"]' in selector:
+                        page.loaded = True
+                    else:
+                        await super().wait_for(state=state, timeout=timeout)
+
+            return LoadingLocator(False)
+
+    settings = replace(
+        load_settings(profile_path=write_profile(tmp_path), environ=VALID_ENV),
+        database_path=tmp_path / "agent.db",
+    )
+    database = Database(settings.database_path)
+    client = HHClient(
+        FakeContext(LoadingPage()), settings, database, ApprovalGuard(settings, database),
+        sleep=lambda _seconds: asyncio.sleep(0),
+    )
+    summary = VacancySummary("job-1", "Developer", "https://hh.ru/vacancy/1", "Python")
+
+    result = asyncio.run(client.read_vacancy(summary))
+
+    assert result.state is PageState.VACANCY_LOADED
+    assert result.description == "Описание вакансии."
 
 
 @pytest.mark.parametrize(
@@ -411,6 +485,7 @@ def test_search_returns_only_pending_existing_vacancies_as_repeats(
         database_path=tmp_path / "agent.db",
         min_seconds_between_actions=0,
         max_pages_per_query=1,
+        max_vacancies_per_query=1,
     )
     database = Database(settings.database_path)
     database.init()
@@ -594,6 +669,55 @@ def test_login_check_retries_temporary_navigation_errors(tmp_path: Path) -> None
     assert page.attempts == 3
 
 
+@pytest.mark.parametrize("redirect", [False, True])
+def test_headless_login_requires_positive_session_marker(tmp_path: Path, redirect: bool) -> None:
+    settings = replace(
+        load_settings(profile_path=write_profile(tmp_path), environ=VALID_ENV),
+        database_path=tmp_path / "agent.db",
+        browser_headless=True,
+    )
+    database = Database(settings.database_path)
+    page = FakePage('[data-qa="mainmenu_applicantProfile"]' if redirect else "")
+    if redirect:
+        page.url = "https://hh.ru/auth/login"
+    client = HHClient(FakeContext(page), settings, database, ApprovalGuard(settings, database))
+
+    assert not asyncio.run(client.ensure_login())
+
+
+@pytest.mark.parametrize("signed_in", [False, True])
+def test_interactive_login_rechecks_session_after_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signed_in: bool
+) -> None:
+    settings = replace(
+        load_settings(profile_path=write_profile(tmp_path), environ=VALID_ENV),
+        database_path=tmp_path / "agent.db",
+        browser_headless=False,
+    )
+
+    class LoginPage(FakePage):
+        completed_prompt = False
+
+        async def goto(self, url: str, **kwargs) -> None:
+            if self.completed_prompt:
+                self.url = url
+                if signed_in:
+                    self.visible_selector = '[data-qa="mainmenu_applicantProfile"]'
+            else:
+                self.url = "https://hh.ru/account/login"
+
+    page = LoginPage()
+
+    def confirm(_prompt: str) -> None:
+        page.completed_prompt = True
+
+    monkeypatch.setattr("builtins.input", confirm)
+    database = Database(settings.database_path)
+    client = HHClient(FakeContext(page), settings, database, ApprovalGuard(settings, database))
+
+    assert asyncio.run(client.ensure_login()) is signed_in
+
+
 def test_captcha_solution_uses_submit_button(tmp_path: Path) -> None:
     settings = replace(
         load_settings(profile_path=write_profile(tmp_path), environ=VALID_ENV),
@@ -630,6 +754,9 @@ def test_captcha_solution_uses_submit_button(tmp_path: Path) -> None:
         ("Менеджер по продажам", (), None),
         ("Python sales engineer", ("sales",), "sales"),
         ("Python developer", (), None),
+        ("Python developer at Factory", (), None),
+        ("Junior Contractor", (), None),
+        ("CTO / Python developer", (), "cto"),
     ],
 )
 def test_title_filter_returns_the_matched_reason(
@@ -664,3 +791,184 @@ def test_vacancy_policy_is_strict_before_llm(
         hybrid_locations=("Иннополис", "Казань"),
         excluded_positions=(),
     ) == expected
+
+def test_vacancy_policy_honors_enabled_work_formats() -> None:
+    assert vacancy_rejection_reason(
+        title="Junior Python developer",
+        employment_form="PART",
+        work_format="HYBRID",
+        location="Иннополис",
+        hybrid_locations=("Иннополис",),
+        excluded_positions=(),
+        work_formats=("REMOTE",),
+    ) == "work_format=HYBRID"
+
+
+@pytest.mark.parametrize("outcome", ["result", "empty", "unavailable"])
+def test_search_waits_for_result_or_explicit_empty_state(tmp_path: Path, outcome: str):
+    settings = replace(
+        load_settings(profile_path=write_profile(tmp_path), environ=VALID_ENV),
+        database_path=tmp_path / "agent.db",
+        min_seconds_between_actions=0,
+        max_pages_per_query=1,
+    )
+    database = Database(settings.database_path)
+    database.init()
+
+    class LoadingSearchPage(SearchPage):
+        waited = False
+
+        def locator(self, selector):
+            if ", " in selector:
+                class LoadingLocator(FakeLocator):
+                    async def wait_for(self, *, state, timeout):
+                        page.waited = True
+                        if outcome == "unavailable":
+                            raise PlaywrightTimeoutError("no result marker")
+                        if outcome == "result":
+                            page.cards = [SearchCard("https://hh.ru/vacancy/123", "Junior")]
+                            results.cards = page.cards
+
+                return LoadingLocator(False)
+            if "serp-item__title" in selector:
+                return results
+            return FakeLocator(self.waited and outcome == "empty" and "no-vacancies" in selector)
+
+    page = LoadingSearchPage()
+    results = SearchLocator([])
+    client = HHClient(FakeContext(page), settings, database, ApprovalGuard(settings, database))
+
+    result = asyncio.run(client.search_vacancies("Python", (), ()))
+
+    assert page.waited
+    assert result.found_results == int(outcome == "result")
+    assert result.error_reason == (
+        "search_results_unavailable" if outcome == "unavailable" else ""
+    )
+
+
+def test_message_delivery_retries_and_notifies_on_new_unread_transition(tmp_path: Path):
+    settings = replace(
+        load_settings(profile_path=write_profile(tmp_path), environ=VALID_ENV),
+        database_path=tmp_path / "agent.db",
+        min_seconds_between_actions=0,
+    )
+    database = Database(settings.database_path)
+    database.init()
+
+    class Negotiation:
+        unread = True
+
+        async def get_attribute(self, attribute, **kwargs):
+            return None
+
+        def locator(self, selector):
+            if "badge" in selector:
+                return FakeLocator(self.unread)
+            if "vacancy-link" in selector:
+                return TextLocator("Junior", "/vacancy/123")
+            return FakeLocator(False)
+
+    card = Negotiation()
+
+    class NegotiationsPage(FakePage):
+        def locator(self, selector):
+            return SearchLocator([card])
+
+    client = HHClient(
+        FakeContext(NegotiationsPage()), settings, database, ApprovalGuard(settings, database)
+    )
+    attempts = []
+
+    async def notify(message):
+        attempts.append(message)
+        if len(attempts) == 1:
+            raise RuntimeError("Telegram unavailable")
+
+    async def poll():
+        await client.check_messages(notify)
+        await client.check_messages(notify)
+        await client.check_messages(notify)
+        card.unread = False
+        await client.check_messages(notify)
+        card.unread = True
+        await client.check_messages(notify)
+
+    asyncio.run(poll())
+
+    assert len(attempts) == 3
+    assert all("https://hh.ru/vacancy/123" in message for message in attempts)
+
+
+@pytest.mark.parametrize("marker", ["message_id", "preview", "count", "timestamp"])
+def test_new_message_is_delivered_even_if_conversation_stays_unread(
+    tmp_path: Path, marker: str
+):
+    settings = replace(
+        load_settings(profile_path=write_profile(tmp_path), environ=VALID_ENV),
+        database_path=tmp_path / "agent.db",
+        min_seconds_between_actions=0,
+    )
+    database = Database(settings.database_path)
+    database.init()
+
+    class Negotiation:
+        latest = "1"
+        unread = True
+
+        async def get_attribute(self, attribute, **kwargs):
+            return self.latest if attribute == "data-latest-message-id" and marker == "message_id" else None
+
+        def locator(self, selector):
+            if "badge" in selector:
+                badge = TextLocator(self.latest if marker == "count" else "Новое")
+                badge.visible = self.unread
+                return badge
+            if "vacancy-link" in selector:
+                return TextLocator("Junior", "/vacancy/123")
+            if "preview" in selector and marker == "preview":
+                return TextLocator(self.latest)
+            if "time" in selector and marker == "timestamp":
+                class Timestamp(TextLocator):
+                    async def get_attribute(self, attribute, **kwargs):
+                        return f"2026-07-26T09:00:0{card.latest}Z" if attribute == "datetime" else None
+
+                return Timestamp(self.latest)
+            return FakeLocator(False)
+
+    card = Negotiation()
+
+    class NegotiationsPage(FakePage):
+        def locator(self, selector):
+            return SearchLocator([card])
+
+    def client():
+        reopened = Database(settings.database_path)
+        return HHClient(
+            FakeContext(NegotiationsPage()), settings, reopened,
+            ApprovalGuard(settings, reopened), sleep=lambda _: asyncio.sleep(0),
+        )
+
+    attempts = []
+
+    async def notify(message):
+        attempts.append(message)
+        if len(attempts) == 2:
+            raise RuntimeError("Telegram unavailable")
+
+    async def poll():
+        await client().check_messages(notify)
+        await client().check_messages(notify)
+        assert len(attempts) == 1
+        card.latest = "2"
+        await client().check_messages(notify)
+        await client().check_messages(notify)
+        await client().check_messages(notify)
+        assert len(attempts) == 3
+        card.unread = False
+        await client().check_messages(notify)
+        card.unread = True
+        await client().check_messages(notify)
+        assert len(attempts) == 4
+
+    asyncio.run(poll())

@@ -21,7 +21,7 @@ from database import Database, SearchRun, VacancyStatus
 from fit_summary import normalize_fit_summary
 from hh_client import HHClient, PageState, VacancySummary
 from llm.base import LLMProvider
-from llm.errors import LLMError
+from llm.errors import LLMDailyLimitError, LLMError
 from llm.factory import create_llm_provider
 from llm.session import SessionLLMRouter
 from llm.types import LLMRequest
@@ -31,6 +31,7 @@ from vacancy_filter import vacancy_rejection_reason
 
 
 logger = logging.getLogger(__name__)
+PROCESSING_MAX_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -128,9 +129,73 @@ async def process_vacancy(
     telegram: TelegramService,
     *,
     now_factory: Callable[[], datetime] | None = None,
+    control: AgentControl | None = None,
 ) -> VacancyProcessResult:
-    now = (now_factory or (lambda: datetime.now(UTC)))()
+    clock = now_factory or (lambda: datetime.now(UTC))
+    now = clock()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
     existing = database.get(summary.id)
+
+    async def deliver_preview(*, page_state: PageState | None = None) -> VacancyProcessResult:
+        attempt_at = clock()
+        retry_delay = timedelta(minutes=settings.check_interval_minutes)
+        vacancy = database.begin_preview_attempt(
+            summary.id,
+            now=attempt_at,
+            retry_at=attempt_at + retry_delay,
+            max_attempts=PROCESSING_MAX_ATTEMPTS,
+        )
+        if vacancy is None:
+            return VacancyProcessResult("ignored")
+        include_actions = bool(vacancy.preview_with_actions) and settings.app_mode == "approval"
+        try:
+            await telegram.send_preview(vacancy, include_actions=include_actions)
+        except TelegramAPIError:
+            succeeded = False
+        else:
+            succeeded = True
+        finished_at = clock()
+        finished = database.finish_preview_attempt(
+            vacancy,
+            succeeded=succeeded,
+            include_actions=include_actions,
+            now=finished_at,
+            retry_at=finished_at + retry_delay,
+            max_attempts=PROCESSING_MAX_ATTEMPTS,
+        )
+        if not succeeded:
+            return VacancyProcessResult("other_error", "telegram_error", page_state)
+        if not finished:
+            return VacancyProcessResult("other_error", "preview_transition_failed", page_state)
+        return VacancyProcessResult("telegram_card", page_state=page_state)
+
+    def record_failure(
+        reason: str,
+        page_state: PageState,
+        *,
+        retryable: bool = True,
+        waiting_for_provider: bool = False,
+    ) -> VacancyProcessResult:
+        attempts = (existing.analysis_attempts if existing else 0) + int(retryable)
+        retry_at = None
+        if attempts < PROCESSING_MAX_ATTEMPTS and (retryable or waiting_for_provider):
+            retry_at = clock() + timedelta(minutes=settings.check_interval_minutes)
+        database.record_processing_failure(
+            summary.id, reason=reason, retry_at=retry_at, attempts=attempts
+        )
+        return VacancyProcessResult("other_error", reason, page_state)
+
+    def record_llm_failure(
+        operation: str, error: LLMError
+    ) -> VacancyProcessResult:
+        return record_failure(
+            f"{operation}_{error.category}",
+            PageState.VACANCY_LOADED,
+            retryable=error.retryable,
+            waiting_for_provider=isinstance(error, LLMDailyLimitError)
+            or (control is not None and not control.llm_ready),
+        )
     if summary.previously_sent:
         if existing is None or existing.status is not VacancyStatus.PENDING_APPROVAL:
             return VacancyProcessResult("ignored")
@@ -141,9 +206,15 @@ async def process_vacancy(
         except TelegramAPIError:
             return VacancyProcessResult("other_error", "telegram_error")
         return VacancyProcessResult("telegram_card")
+    if existing is not None and existing.preview_with_actions is not None:
+        return await deliver_preview()
     if existing is not None and (
         existing.status is not VacancyStatus.DISCOVERED
         or existing.llm_decision is not None
+        or (
+            existing.analysis_retry_at is not None
+            and datetime.fromisoformat(existing.analysis_retry_at) > now
+        )
     ):
         return VacancyProcessResult("ignored")
     details = await hh_client.read_vacancy(summary, telegram.request_captcha)
@@ -171,16 +242,24 @@ async def process_vacancy(
         logger.info("vacancy_resumed job_id=%s", summary.id)
     if details.state is not PageState.VACANCY_LOADED:
         error = details.error or details.state.value
-        database.transition(
-            summary.id,
-            VacancyStatus.DISCOVERED,
-            VacancyStatus.APPLY_FAILED,
-            error_text=error,
+        record_failure(
+            error,
+            details.state,
+            retryable=details.state is not PageState.VACANCY_REMOVED,
         )
         logger.error("vacancy_read_failed job_id=%s state=%s", summary.id, details.state.value)
         return VacancyProcessResult(
             "other_error", details.state.value, details.state
         )
+    if existing is not None and not database.refresh_discovered_details(
+        summary.id,
+        company=details.company,
+        company_url=details.company_url,
+        description_hash=description_hash,
+        employment_form=details.employment_form,
+        work_format=details.work_format,
+    ):
+        return VacancyProcessResult("ignored")
 
     rejection = vacancy_rejection_reason(
         title=summary.title,
@@ -189,6 +268,7 @@ async def process_vacancy(
         location=details.location,
         hybrid_locations=settings.profile.hh.hybrid_locations,
         excluded_positions=settings.profile.candidate.excluded_positions,
+        work_formats=settings.profile.hh.work_formats,
     )
     if rejection:
         database.transition(
@@ -196,6 +276,7 @@ async def process_vacancy(
             VacancyStatus.DISCOVERED,
             VacancyStatus.REJECTED_BY_FILTER,
             llm_reason=rejection,
+            error_text="",
         )
         logger.info("vacancy_rejected job_id=%s source=filter", summary.id)
         return VacancyProcessResult(
@@ -205,9 +286,12 @@ async def process_vacancy(
             "unknown" in {details.employment_form, details.work_format},
         )
 
-    suitability = await analyzer.assess(
-        summary.title, details.description, details.experience
-    )
+    try:
+        suitability = await analyzer.assess(
+            summary.title, details.description, details.experience
+        )
+    except LLMError as error:
+        return record_llm_failure("analysis", error)
     if (
         not suitability.suitable
         or not suitability.role_match
@@ -220,6 +304,7 @@ async def process_vacancy(
             llm_decision=False,
             llm_reason=suitability.reason,
             confidence=suitability.confidence,
+            error_text="",
         )
         logger.info("vacancy_rejected job_id=%s source=llm", summary.id)
         return VacancyProcessResult(
@@ -234,57 +319,26 @@ async def process_vacancy(
         reviews_count=company_details.reviews_count,
     )
 
-    letter = await analyzer.generate_cover_letter(summary.title, details.description)
-    if not letter.strip():
-        database.transition(
-            summary.id,
-            VacancyStatus.DISCOVERED,
-            VacancyStatus.APPLY_FAILED,
-            error_text="cover letter generation failed",
-        )
-        return VacancyProcessResult(
-            "other_error",
-            "cover_letter_generation_failed",
-            PageState.VACANCY_LOADED,
-        )
-
-    include_actions = settings.app_mode != "dry_run"
-    if not include_actions:
-        database.store_analysis(
-            summary.id,
-            cover_letter=letter,
-            llm_decision=True,
-            llm_reason=suitability.reason,
-            confidence=suitability.confidence,
-            fit_summary=fit_summary,
-        )
-    elif not database.request_approval(
-            job_id=summary.id,
-            cover_letter=letter,
-            llm_decision=True,
-            llm_reason=suitability.reason,
-            confidence=suitability.confidence,
-            fit_summary=fit_summary,
-            now=now,
-        ):
-        return VacancyProcessResult(
-            "other_error", "approval_transition_failed", PageState.VACANCY_LOADED
-        )
     try:
-        await telegram.send_preview(
-            database.get(summary.id), include_actions=include_actions
-        )
-    except TelegramAPIError:
-        database.transition(
-            summary.id,
-            (VacancyStatus.DISCOVERED, VacancyStatus.PENDING_APPROVAL),
-            VacancyStatus.APPLY_FAILED,
-            error_text="telegram_error",
-        )
+        letter = await analyzer.generate_cover_letter(summary.title, details.description)
+    except LLMError as error:
+        return record_llm_failure("cover_letter", error)
+    if not letter.strip():
+        return record_failure("cover_letter_generation_failed", PageState.VACANCY_LOADED)
+
+    if not database.store_analysis(
+        summary.id,
+        cover_letter=letter,
+        llm_decision=True,
+        llm_reason=suitability.reason,
+        confidence=suitability.confidence,
+        fit_summary=fit_summary,
+        preview_with_actions=settings.app_mode == "approval",
+    ):
         return VacancyProcessResult(
-            "other_error", "telegram_error", PageState.VACANCY_LOADED
+            "other_error", "preview_transition_failed", PageState.VACANCY_LOADED
         )
-    return VacancyProcessResult("telegram_card", page_state=PageState.VACANCY_LOADED)
+    return await deliver_preview(page_state=PageState.VACANCY_LOADED)
 
 
 async def run_search_cycle(
@@ -308,6 +362,9 @@ async def run_search_cycle(
         "search_cycle_started queries=%s", len(settings.profile.hh.search_queries)
     )
 
+    def search_allowed() -> bool:
+        return control.llm_ready and not control.paused and not control.stop_event.is_set()
+
     async def process(summary: VacancySummary) -> None:
         nonlocal circuit_reason, state
         if summary.id in handled_ids:
@@ -321,6 +378,7 @@ async def run_search_cycle(
             analyzer,
             telegram,
             now_factory=now,
+            control=control,
         )
         stats.record(result)
         circuit_reason = stats.circuit_reason(settings)
@@ -331,8 +389,8 @@ async def run_search_cycle(
 
     try:
         database.expire_approved(now())
-        for vacancy in database.unprocessed_discovered():
-            if control.stop_event.is_set() or control.paused:
+        for vacancy in database.unprocessed_discovered(now=now()):
+            if not search_allowed():
                 break
             await process(
                 VacancySummary(
@@ -343,7 +401,7 @@ async def run_search_cycle(
                 )
             )
         for query in settings.profile.hh.search_queries:
-            if control.paused or control.stop_event.is_set():
+            if not search_allowed():
                 break
             logger.info("search_query_started query=%r", query)
             search = await hh_client.search_vacancies(
@@ -379,10 +437,10 @@ async def run_search_cycle(
                 control.paused = True
                 control.circuit_reason = circuit_reason
             for summary in search.summaries:
-                if control.paused or control.stop_event.is_set():
+                if not search_allowed():
                     break
                 await process(summary)
-        if not control.paused and not control.stop_event.is_set():
+        if search_allowed():
             await hh_client.check_messages(telegram.notify)
     except Exception as exc:
         state = "failed"
@@ -559,6 +617,14 @@ async def run(settings: Settings) -> None:
             validate_cover_letter=analyzer.validate_manual_cover_letter,
             rewrite_cover_letter=analyzer.rewrite_cover_letter,
         )
+        for vacancy in database.recover_interrupted_applications():
+            try:
+                await telegram.notify(
+                    "Результат отклика после прерывания неизвестен. "
+                    f"Проверьте отклик в HH.ru вручную.\n{vacancy.url}"
+                )
+            except TelegramAPIError:
+                logger.warning("recovery_notification_failed job_id=%s", vacancy.id)
         if router is not None:
             router.set_telegram_handlers(
                 telegram.notify,
